@@ -1,9 +1,9 @@
 # nemochonk-nano-tp2-gufo-extension
 
-NemoChonk Nano 95B-A7B on **two** Strix Halo machines joined by USB4, as an
-extension for [Gufo](https://github.com/gufo-org/gufo). It replaces Gufo's
-built-in `nemochonk_nano`, which runs on one machine; on one machine it works
-as before.
+NemoChonk Nano 95B-A7B on **two** Strix Halo machines joined by USB4: an
+extension that adds two-machine support to the model in
+[Gufo](https://github.com/gufo-org/gufo). Gufo itself stays unchanged, and on
+one machine Nano runs as before.
 
 <p align="center">
   <a href="docs/cat.html"><img src="docs/cat.jpg" alt="A cat on a window sill at night, snow falling over the houses behind it, a steaming cup beside it." width="760"></a>
@@ -34,7 +34,9 @@ gufo extension install --replace-builtin \
   https://github.com/accemlcc/nemochonk-nano-tp2-gufo-extension@v0.2.0
 ```
 
-`gufo extension remove nemochonk_nano` brings the built-in one back.
+Gufo asks for `--replace-builtin` because it already includes an extension
+named `nemochonk_nano`: with the flag it loads this one instead.
+`gufo extension remove nemochonk_nano` undoes that.
 
 ## Start a pair
 
