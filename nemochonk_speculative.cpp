@@ -48,7 +48,7 @@ void NemoChonkVerifyShared::SettleAll() {
   // Settle removes the executor from pending_.
   while (!pending_.empty())
     pending_.back()->Settle();
-  Hip(hipStreamSynchronize(engine_->stream()), "accept");
+  engine_->Synchronize("accept");
 }
 
 void NemoChonkVerifyShared::Abandon() noexcept {
@@ -111,6 +111,8 @@ std::vector<sampling::TokenId> NemoChonkTargetExecutor::Predictions(
                                     : first_pos + static_cast<std::uint32_t>(r);
     shared_->picker().Pick(e.stream(), logits, rows, pos, *coupled_, ids,
                            values);
+    if (e.tp_world_size() > 1)
+      e.Synchronize("coupled pick");
   } else {
     // Each row's id and its logit (clamped to the row), in one round trip.
     e.ArgmaxHost(logits, rows, ids, values);
@@ -166,6 +168,8 @@ std::vector<sampling::TokenId> NemoChonkTargetExecutor::RowPredictions(
     pos[r] = positions != nullptr
                  ? positions[r]
                  : start_pos + 1 + static_cast<std::uint32_t>(r);
+  if (shared_->engine().tp_world_size() > 1)
+    shared_->engine().Synchronize("guided verify");
   std::size_t accepted = 0;
   const auto ids = GuidedPredict(
       shared_->engine().stream(), shared_->picker(), *guided_, logits, tokens,
@@ -198,7 +202,7 @@ sampling::TokenId NemoChonkTargetExecutor::ForwardToken(
   e.Decode(s, std::span<const std::int32_t>(&id, 1), nullptr);
   slot_->has_logits = true;
   if (!compute_logits) {
-    Hip(hipStreamSynchronize(e.stream()), "decode");
+    e.Synchronize("decode");
     return 0;
   }
   return RowPredictions(s.logits(), {&id, 1}, pos).front();
@@ -247,6 +251,8 @@ void NemoChonkTargetExecutor::ListRows(
     return;
   const auto* near = shared.picker().Near(shared.engine().stream(),
                                           shared.verify_logits(), vocab, rules);
+  if (shared.engine().tp_world_size() > 1)
+    shared.engine().Synchronize("verify near");
   for (auto* x : executors)
     if (lists(*x))
       for (int r = 0; r < x->pending_->rows; ++r)
@@ -394,6 +400,8 @@ NemoChonkTargetExecutor::ForwardVerificationBatch(
     float v[Engine::kMaxBatchRows];
     shared_->picker().Pick(shared_->engine().stream(), shared_->verify_logits(),
                            coupled, at, v);
+    if (shared_->engine().tp_world_size() > 1)
+      shared_->engine().Synchronize("coupled batch pick");
     for (std::size_t j = 0; j < coupled.size(); ++j) {
       picked[coupled[j].row] = at[j];
       values[coupled[j].row] = v[j];
@@ -584,7 +592,7 @@ NemoChonkTargetExecutor::TryVerifyGreedyTree(sampling::TokenId current_token,
                           static_cast<std::size_t>(tree.accept_row) * kVocabRow,
                       VerifyScreen().has_value());
   slot_->has_logits = true;
-  Hip(hipStreamSynchronize(e.stream()), "tree accept");
+  e.Synchronize("tree accept");
   return result;
 }
 

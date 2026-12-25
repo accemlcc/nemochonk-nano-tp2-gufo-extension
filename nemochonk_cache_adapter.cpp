@@ -79,7 +79,7 @@ NemoChonkSlot::~NemoChonkSlot() {
   auto& access = adapter_.access();
   const std::lock_guard lock(access.mutex);
   // No work that uses the buffers may be in flight when they are freed.
-  (void)hipStreamSynchronize(access.engine->stream());
+  access.engine->DrainStreams();
   session_.reset();
 }
 
@@ -114,7 +114,8 @@ NemoChonkCacheAdapter::NemoChonkCacheAdapter(
     std::shared_ptr<EngineAccess> access, cache::Identity identity,
     bool durable)
     : access_(std::move(access)),
-      layout_(access_->engine->config(), access_->engine->has_mtp()),
+      layout_(access_->engine->config(), access_->engine->has_mtp(),
+              access_->engine->tp_world_size()),
       identity_(std::move(identity)),
       durable_(durable) {
   if (identity_.empty())
@@ -132,6 +133,7 @@ NemoChonkSlot& NemoChonkCacheAdapter::AsSlot(cache::Slot& slot) const {
 
 void NemoChonkCacheAdapter::SettleEngine() const {
   const hipError_t e = hipStreamSynchronize(access_->engine->stream());
+  access_->engine->DrainStreams();
   if (e != hipSuccess) {
     (void)hipGetLastError();
     throw std::runtime_error(std::string("nemochonk: engine stream: ") +
@@ -229,12 +231,12 @@ void NemoChonkCacheAdapter::CapturePrivateInto(
       case Part::kGdpState:
         src = bv->gdp_state +
               static_cast<std::size_t>(access_->engine->gdp_ordinal(c.block)) *
-                  (kGdpStateBytes / sizeof(float));
+                  access_->engine->tp_layout().gdp_state_floats();
         break;
       case Part::kGdpConv:
         src = bv->gdp_conv +
               static_cast<std::size_t>(access_->engine->gdp_ordinal(c.block)) *
-                  (kGdpConvBytes / sizeof(float));
+                  access_->engine->tp_layout().gdp_conv_floats();
         break;
       case Part::kMtpHidden:
         src = bv->h_last;

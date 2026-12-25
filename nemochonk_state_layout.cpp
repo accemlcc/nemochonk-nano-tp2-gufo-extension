@@ -11,7 +11,13 @@
 
 namespace gufo::models::nemochonk {
 
-StateLayout::StateLayout(const Config& config, bool mtp) : mtp_(mtp) {
+StateLayout::StateLayout(const Config& config, bool mtp,
+                         std::uint32_t tp_world_size)
+    : tp_world_size_(tp_world_size), mtp_(mtp) {
+  if (tp_world_size != 1 && tp_world_size != 2)
+    throw std::invalid_argument("nemochonk: unsupported TP world size");
+  const std::size_t gdp_state_bytes = kGdpStateBytes / tp_world_size;
+  const std::size_t gdp_conv_bytes = kGdpConvBytes / tp_world_size;
   const auto add = [&](Part part, cache::ComponentKind kind, std::size_t row,
                        std::size_t state, std::uint32_t block,
                        std::uint32_t mqa) {
@@ -29,8 +35,8 @@ StateLayout::StateLayout(const Config& config, bool mtp) : mtp_(mtp) {
   add(Part::kLogits, K::kPrivateState, 0, kLogitsBytes, 0, 0);
   for (std::uint32_t b = 0; b < config.blocks.size(); ++b) {
     if (config.blocks[b].mixer == Mixer::kGdp) {
-      add(Part::kGdpState, K::kPrivateState, 0, kGdpStateBytes, b, 0);
-      add(Part::kGdpConv, K::kPrivateState, 0, kGdpConvBytes, b, 0);
+      add(Part::kGdpState, K::kPrivateState, 0, gdp_state_bytes, b, 0);
+      add(Part::kGdpConv, K::kPrivateState, 0, gdp_conv_bytes, b, 0);
       ++gdp_blocks_;
     } else {
       add(Part::kKey, K::kAppendRows, kKvRowBytes, 0, b, mqa_blocks_);
@@ -190,10 +196,10 @@ std::byte* PrivateBase(const Session& s, const StateComponent& c,
       *total = kLogitsBytes;
       return reinterpret_cast<std::byte*>(s.logits());
     case Part::kGdpState:
-      *total = kGdpStateBytes;
+      *total = s.gdp_state_bytes();
       return reinterpret_cast<std::byte*>(s.gdp.at(c.block).state);
     case Part::kGdpConv:
-      *total = kGdpConvBytes;
+      *total = s.gdp_conv_bytes();
       return reinterpret_cast<std::byte*>(s.gdp.at(c.block).conv);
     case Part::kMtpHidden:
       *total = kHiddenBytes;
@@ -317,9 +323,9 @@ void SessionStateAccess::ResetRecurrent(Session& s, void* stream) {
   s.SettleRollback(true);
   for (const auto& g : s.gdp) {
     if (g.state != nullptr)
-      Check(hipMemsetAsync(g.state, 0, kGdpStateBytes, st), "state reset");
+      Check(hipMemsetAsync(g.state, 0, s.gdp_state_bytes(), st), "state reset");
     if (g.conv != nullptr)
-      Check(hipMemsetAsync(g.conv, 0, kGdpConvBytes, st), "conv reset");
+      Check(hipMemsetAsync(g.conv, 0, s.gdp_conv_bytes(), st), "conv reset");
   }
   Check(hipStreamSynchronize(st), "state reset");
   s.set_position(0);

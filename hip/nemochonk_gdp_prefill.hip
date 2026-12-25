@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include "hip/nemochonk_kernels.hpp"
 #include "hip/nemochonk_kernels_common.hpp"
@@ -222,10 +223,14 @@ __device__ __forceinline__ void RecurStage(v32f& s, int n, const Stage& in,
 /// 16 keys of one of the eight subs. grid (2, heads): a head's two blocks read
 /// the same keys, and started together they stay close enough to share them in
 /// the caches.
+template<int kH>
 __global__ __launch_bounds__(kBlockThreads) void GdpRecurPrefillKernel(
     float* __restrict__ state, const float* __restrict__ conv,
     const float* __restrict__ beta, const float* __restrict__ g,
     float* __restrict__ out, int ldo, int rows) {
+  constexpr int kQ = kH * kGdpKey;
+  constexpr int kVOff = (1 + kGdpSteps) * kQ;
+  constexpr int kCh = kVOff + kGdpSteps * kH * kGdpValue;
   constexpr int R = kLaneRows;
   __shared__ __attribute__((aligned(16))) Stage lds[2];
   const int h = static_cast<int>(blockIdx.y);
@@ -248,11 +253,11 @@ __global__ __launch_bounds__(kBlockThreads) void GdpRecurPrefillKernel(
 #pragma unroll
     for (int d = 0; d < kOwn; ++d) {
       const int t = min(t0 + wave * kOwn + d, rows - 1);
-      const float* c = conv + static_cast<std::size_t>(t) * kGdpChannels;
+      const float* c = conv + static_cast<std::size_t>(t) * kCh;
 #pragma unroll
       for (int a = 0; a < kVecs; ++a) {
         const int off =
-            a < kGdpSteps ? kGdpQ + (a * kGdpHeads + h) * kGdpKey : h * kGdpKey;
+            a < kGdpSteps ? kQ + (a * kH + h) * kGdpKey : h * kGdpKey;
         lk[d][a] = *reinterpret_cast<const f4*>(c + off + lane * 4);
       }
     }
@@ -262,15 +267,15 @@ __global__ __launch_bounds__(kBlockThreads) void GdpRecurPrefillKernel(
       const int d = i / (kGdpSteps * 8), a = i / 8 % kGdpSteps, f = i % 8;
       const int t = min(t0 + d, rows - 1);
       lv[p] = *reinterpret_cast<const f4*>(
-          conv + static_cast<std::size_t>(t) * kGdpChannels + kGdpVOff +
-          (a * kGdpHeads + h) * kGdpValue + j0 + f * 4);
+          conv + static_cast<std::size_t>(t) * kCh + kVOff +
+          (a * kH + h) * kGdpValue + j0 + f * 4);
     }
     if (tid < kStage) {
       const std::size_t t = min(t0 + tid, rows - 1);
 #pragma unroll
       for (int a = 0; a < kGdpSteps; ++a)
-        lc[a] = beta[(t * kGdpSteps + a) * kGdpHeads + h];
-      lc[3] = g[t * kGdpHeads + h];
+        lc[a] = beta[(t * kGdpSteps + a) * kH + h];
+      lc[3] = g[t * kH + h];
     }
   };
   const auto stage = [&](Stage& to) __attribute__((always_inline)) {
@@ -325,29 +330,39 @@ __global__ __launch_bounds__(kBlockThreads) void GdpRecurPrefillKernel(
 
 void GdpRecurPrefill(hipStream_t s, float* state, const float* conv_out,
                      const float* beta, const float* g, float* out, int rows,
-                     int ldo, const RowCaptures* cap) {
+                     int ldo, const RowCaptures* cap, int gdp_heads) {
   if (rows <= 0)
     return;
-  // Captures split the rows into runs; each run carries the state on in
-  // memory, which changes no value, and a capture copies it.
-  constexpr std::size_t kStateBytes =
-      sizeof(float) * kGdpHeads * kGdpValue * kGdpKey;
-  const int n = cap != nullptr ? cap->n : 0;
-  int r0 = 0;
-  for (int c = 0; c <= n; ++c) {
-    const int r1 = c < n ? cap->rows[c] + 1 : rows;
-    if (r1 > r0) {
-      const std::size_t t = static_cast<std::size_t>(r0);
-      GdpRecurPrefillKernel<<<dim3(kGdpValue / kBlockValues, kGdpHeads),
-                              kBlockThreads, 0, s>>>(
-          state, conv_out + t * kGdpChannels, beta + t * kGdpSteps * kGdpHeads,
-          g + t * kGdpHeads, out + t * ldo, ldo, r1 - r0);
-      r0 = r1;
+  const auto run = [&]<int kH>() {
+    // Captures split the rows into runs; each run carries the state on in
+    // memory, which changes no value, and a capture copies it.
+    constexpr int kCh =
+        (1 + kGdpSteps) * kH * kGdpKey + kGdpSteps * kH * kGdpValue;
+    constexpr std::size_t kStateBytes =
+        sizeof(float) * kH * kGdpValue * kGdpKey;
+    const int n = cap != nullptr ? cap->n : 0;
+    int r0 = 0;
+    for (int c = 0; c <= n; ++c) {
+      const int r1 = c < n ? cap->rows[c] + 1 : rows;
+      if (r1 > r0) {
+        const std::size_t t = static_cast<std::size_t>(r0);
+        GdpRecurPrefillKernel<kH>
+            <<<dim3(kGdpValue / kBlockValues, kH), kBlockThreads, 0, s>>>(
+                state, conv_out + t * kCh, beta + t * kGdpSteps * kH,
+                g + t * kH, out + t * ldo, ldo, r1 - r0);
+        r0 = r1;
+      }
+      if (c < n)
+        (void)hipMemcpyAsync(cap->dst[c], state, kStateBytes,
+                             hipMemcpyDeviceToDevice, s);
     }
-    if (c < n)
-      (void)hipMemcpyAsync(cap->dst[c], state, kStateBytes,
-                           hipMemcpyDeviceToDevice, s);
-  }
+  };
+  if (gdp_heads == 24)
+    run.template operator()<24>();
+  else if (gdp_heads == 12)
+    run.template operator()<12>();
+  else
+    throw std::invalid_argument("nemochonk: unsupported GDP head count");
 }
 
 }  // namespace gufo::models::nemochonk::hipk

@@ -176,6 +176,7 @@ void AttentionPrefill(hipStream_t s, const float* q, int ldq,
                       const __half* k_cache, const __half* v_cache, int pos0,
                       int rows, const std::int32_t* sel,
                       const std::int32_t* count, int sel_ld, float* out,
-                      ActPrecision p = ActPrecision::kF16x2, int ldo = 4096);
+                      ActPrecision p = ActPrecision::kF16x2, int ldo = 4096,
+                      int n_heads = 16);
 
 }  // namespace gufo::models::nemochonk::hipk

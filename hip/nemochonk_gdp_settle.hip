@@ -4,19 +4,21 @@
 // the verification's, bit for bit.
 #include <hip/hip_runtime.h>
 
+#include <stdexcept>
+
 #include "hip/nemochonk_kernels_common.hpp"
 
 namespace gufo::models::nemochonk::hipk {
 
 namespace {
 
-constexpr int kSettleConv = kGdpChannels / kConvGroup;  // 132 waves
-constexpr int kSettleWaves =
-    kSettleConv + kGdpHeads * kRecurBlocksPerHead;  // 516
-
-/// GdpSettle: grid (waves of a block's 132 conv groups and 384 recurrence
-/// slices, blocks).
+/// GdpSettle: grid (waves of a block's conv groups and recurrence slices,
+/// blocks).
+template<int kH>
 __global__ __launch_bounds__(kWave) void GdpSettleKernel(GdpSettleList A) {
+  constexpr int kCh =
+      (1 + kGdpSteps) * kH * kGdpKey + kGdpSteps * kH * kGdpValue;
+  constexpr int kSettleConv = kCh / kConvGroup;
   const int u = static_cast<int>(blockIdx.x), il = static_cast<int>(blockIdx.y);
   const int lane = static_cast<int>(threadIdx.x);
   GdpReplay rp = A.replay;
@@ -33,13 +35,13 @@ __global__ __launch_bounds__(kWave) void GdpSettleKernel(GdpSettleList A) {
     for (int i = 0; i < 3; ++i)
 #pragma unroll
       for (int c = 0; c < 4; ++c)
-        v[i][c] = GdpReplayedInput(hist, rp, kGdpChannels, i - 3,
-                                   u * kConvGroup + lane + 32 * c);
+        v[i][c] = GdpReplayedInput<kH>(hist, rp, kCh, i - 3,
+                                       u * kConvGroup + lane + 32 * c);
 #pragma unroll
     for (int i = 0; i < 3; ++i)
 #pragma unroll
       for (int c = 0; c < 4; ++c)
-        hist[i * kGdpChannels + u * kConvGroup + lane + 32 * c] = v[i][c];
+        hist[i * kCh + u * kConvGroup + lane + 32 * c] = v[i][c];
     return;
   }
   const int r = u - kSettleConv;
@@ -59,7 +61,7 @@ __global__ __launch_bounds__(kWave) void GdpSettleKernel(GdpSettleList A) {
     s[4 * i + 2] = v.z;
     s[4 * i + 3] = v.w;
   }
-  GdpReplayRows(h, j, sub, rp, s);
+  GdpReplayRows<kH>(h, j, sub, rp, s);
 #pragma unroll
   for (int i = 0; i < kRecurKeys / 4; ++i)
     st[i] = float4{s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]};
@@ -68,8 +70,20 @@ __global__ __launch_bounds__(kWave) void GdpSettleKernel(GdpSettleList A) {
 }  // namespace
 
 void GdpSettle(hipStream_t s, const GdpSettleList& list) {
-  if (list.n > 0 && list.replay.n > 0)
-    GdpSettleKernel<<<dim3(kSettleWaves, list.n), kWave, 0, s>>>(list);
+  if (list.n <= 0 || list.replay.n <= 0)
+    return;
+  const auto run = [&]<int kH>() {
+    constexpr int kCh =
+        (1 + kGdpSteps) * kH * kGdpKey + kGdpSteps * kH * kGdpValue;
+    constexpr int kSettleWaves = kCh / kConvGroup + kH * kRecurBlocksPerHead;
+    GdpSettleKernel<kH><<<dim3(kSettleWaves, list.n), kWave, 0, s>>>(list);
+  };
+  if (list.gdp_heads == 24)
+    run.template operator()<24>();
+  else if (list.gdp_heads == 12)
+    run.template operator()<12>();
+  else
+    throw std::invalid_argument("nemochonk: unsupported GDP head count");
 }
 
 }  // namespace gufo::models::nemochonk::hipk

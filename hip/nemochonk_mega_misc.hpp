@@ -125,7 +125,8 @@ bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
                            const __half* k_cache, const __half* v_cache,
                            int pos0, int rows, const std::int32_t* sel,
                            const std::int32_t* count, int sel_ld, float* out,
-                           int ldo, float* part, int tree_mode);
+                           int ldo, float* part, int tree_mode,
+                           int n_heads = 16);
 
 /// One session's rows [row0, row0 + rows) of an AttentionLanes launch: its
 /// caches, position and (sparse) selections at the batch rows' sel/count.
@@ -150,6 +151,7 @@ struct AttnLanes {
 bool AttentionSplitCombineLanes(hipStream_t s, const float* q, int ldq,
                                 const AttnLanes& lanes, const std::int32_t* sel,
                                 const std::int32_t* count, int sel_ld,
-                                float* out, int ldo, float* part);
+                                float* out, int ldo, float* part,
+                                int n_heads = 16);
 
 }  // namespace gufo::models::nemochonk::hipk

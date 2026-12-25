@@ -1,3 +1,4 @@
+#include <gufo/ext/experimental/text_tp.hpp>
 #include <gufo/ext/generated/nemochonk_nano_constants.hpp>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/text.hpp>
@@ -23,5 +24,7 @@ void nemochonk_nano_provider_register(gufo::ext::Registry& registry) {
                                 .draft_policy = {},
                                 .draft_policies = {}}},
   });
+  gufo::ext::experimental::RegisterTpTextRunnerFactory(
+      "nemochonk-nano", &gufo::models::nemochonk::CreateNemoChonkTpTextRunner);
 #endif
 }

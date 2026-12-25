@@ -22,6 +22,8 @@
 #include <gufo/ext/experimental/device_error.hpp>
 #include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
+#include <gufo/ext/experimental/text_tp.hpp>
+#include <gufo/ext/experimental/tp_communicator.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/host.hpp>
@@ -347,20 +349,23 @@ struct NemoChonkPromptContext final : g::TextPromptContext {
   }
 };
 
-class NemoChonkRunner final : public g::HipTextModelRunner {
+class NemoChonkRunner final : public g::HipTextModelRunner,
+                              public g::experimental::TpTextRunner {
 public:
   NemoChonkRunner(std::shared_ptr<EngineAccess> access,
                   std::unique_ptr<nt::Tokenizer> tok, std::uint32_t max_context,
                   cache::Identity identity, bool durable,
                   speculative::SpeculativeOptions spec_options,
-                  std::unique_ptr<v::VisionEncoder> vision)
+                  std::unique_ptr<v::VisionEncoder> vision,
+                  std::string tp_model_identity = {})
       : access_(std::move(access)),
         tok_(std::move(tok)),
         max_context_(max_context),
         identity_(std::move(identity)),
         durable_(durable),
         spec_options_(spec_options),
-        vision_(std::move(vision)) {
+        vision_(std::move(vision)),
+        tp_model_identity_(std::move(tp_model_identity)) {
     if (access_->engine->has_mtp())
       spec_ = std::make_unique<NemoChonkVerifyShared>(*access_->engine, *tok_);
     picker_ = std::make_unique<CoupledPicker>();
@@ -404,8 +409,8 @@ public:
     // With the mmproj (--mmproj): images in user and tool messages.
     c.supports_vision = vision_ != nullptr;
     // Checkpoints inside a pass are captured in place (PrefillThrough), so
-    // prompt passes keep their Engine::PassLimit() rows.
-    c.in_pass_checkpoint = true;
+    // prompt passes keep their Engine::PassLimit() rows (disabled under TP=2).
+    c.in_pass_checkpoint = !tp();
     c.max_in_pass_checkpoints =
         static_cast<std::size_t>(Engine::kMaxPassCheckpoints);
     c.prefill_alignment = 1;
@@ -424,7 +429,7 @@ public:
     // session a step).
     d.scheduling = g::TextSchedulingProfile{
         .pass_tokens = engine().SharedPassRows(),
-        .max_layer_groups = kMaxLayerGroups,
+        .max_layer_groups = tp() ? std::size_t{1} : kMaxLayerGroups,
         .max_yield_decode_width =
             static_cast<std::size_t>(Engine::kMaxDecodeBatch)};
     return d;
@@ -434,6 +439,11 @@ public:
     g::TextRunnerResourceClaim c;
     // The trunk's and the MTP head's (zero without the sidecar).
     c.resident_weights_bytes = e.weight_bytes() + e.mtp_weight_bytes();
+    if (const auto& comm = e.tp_communicator()) {
+      const auto res = comm->ResidentBytes();
+      c.resident_weights_bytes = c.resident_weights_bytes.value_or(0) +
+                                 res.device_bytes + res.pinned_host_bytes;
+    }
     // Per session: its K/V/indexer rows (demand-mapped over max_context),
     // recurrent state, conv histories and logits. Scratch is the engine's.
     c.per_request_state_bytes = e.session_bytes();
@@ -651,13 +661,15 @@ public:
 
   /// The first token streams before the prompt snapshot: it is selected
   /// (its draw spent) and kept as the pending selection, so decoding starts
-  /// from exactly this token.
+  /// from exactly this token. Under TP=2, PreviewFirstToken runs on Rank 0
+  /// alone (with a sampler copy), so st.pending stays untouched so both ranks
+  /// enter the first DecodeStep in lockstep.
   [[nodiscard]] std::optional<g::TextDecodeSelection> PreviewFirstToken(
       g::TextRunnerState& state,
       sampling::SamplerState& sampler) const override {
     auto& st = Require(state);
     auto selection = SelectNext(st, sampler);
-    if (!selection.stop)
+    if (!tp() && !selection.stop)
       st.pending = selection;
     return selection;
   }
@@ -666,9 +678,17 @@ public:
   /// over.
   void PreparePrefixReuse(
       g::TextRunnerState& state,
-      std::span<const g::TextRunnerToken> /*prefix*/) const override {
+      std::span<const g::TextRunnerToken> prefix) const override {
     auto& st = Require(state);
     st.pending.reset();
+    if (tp()) {
+      if (prefix.size() == st.session().position()) {
+        std::vector<std::int32_t> known(prefix.begin(), prefix.end());
+        st.session().SetHistory(known);
+      } else {
+        st.session().SetHistory({});
+      }
+    }
     if (st.verifier)
       st.verifier->BeginRequest();
   }
@@ -676,8 +696,128 @@ public:
   /// Reclaim wide scratch left by a prompt that stopped between passes.
   void Idle() const override {
     const std::lock_guard lock(access_->mutex);
-    (void)hipStreamSynchronize(access_->engine->stream());
+    access_->engine->DrainStreams();
     access_->engine->ReleasePrefillScratch();
+  }
+  void PrepareCancellation(g::TextRunnerState&) const override {
+    const std::lock_guard lock(access_->mutex);
+    access_->engine->DrainStreams();
+    access_->engine->ReleasePrefillScratch();
+  }
+
+  // ---- TP=2 hooks ----
+  [[nodiscard]] std::string TpModelIdentity() const override {
+    return tp_model_identity_;
+  }
+  [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
+                                      std::string* error) const override {
+    const auto& comm = engine().tp_communicator();
+    return !comm || comm->BeginOperation(index, error);
+  }
+  [[nodiscard]] bool EndTpOperation(std::uint64_t index,
+                                    std::string* error) const override {
+    const auto& comm = engine().tp_communicator();
+    return !comm || comm->EndOperation(index, error);
+  }
+  void AbortTpOperation(std::string_view reason) const noexcept override {
+    const auto& comm = engine().tp_communicator();
+    if (!comm)
+      return;
+    try {
+      comm->Abort(std::string(reason));
+    } catch (...) {
+      comm->Abort({});
+    }
+  }
+  [[nodiscard]] std::optional<std::uint32_t> PlanPrefill(
+      g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    const auto& st = Require(state);
+    if (offset != st.session().position() || offset >= prompt.size())
+      return std::nullopt;
+    const std::lock_guard lock(access_->mutex);
+    Engine& e = *access_->engine;
+    std::size_t n = PassTokens(e, prompt, offset, max_input_tokens);
+    if (!e.PreparePassRows(n)) {
+      const std::size_t narrow = std::min<std::size_t>(
+          static_cast<std::size_t>(Engine::kLastPassRows), e.PassLimit());
+      n = std::min(n, narrow);
+    }
+    return static_cast<std::uint32_t>(n);
+  }
+  [[nodiscard]] g::TextPrefillStep PrefillPlanned(
+      g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::uint32_t plan) const override {
+    return RunPrefill(state, prompt, offset, max_input_tokens, {}, {},
+                      static_cast<std::size_t>(plan));
+  }
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
+      g::TextRunnerState&, std::size_t max_tokens,
+      const sampling::SamplerState& sampler, std::size_t) const override {
+    if (!spec_ || max_tokens < 2 ||
+        (sampler.config().logprobs &&
+         NemoChonkGuided(sampler, tok_->VocabSize())))
+      return std::nullopt;
+    return 1u;
+  }
+  [[nodiscard]] g::TextDecodeStep DecodeStepPlanned(
+      g::TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler, std::uint32_t) const override {
+    return DecodeStep(state, max_tokens, sampler);
+  }
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeBatch(
+      std::span<const g::TextRunnerDecode> decodes) const override {
+    if (!spec_ || decodes.size() < 2)
+      return std::nullopt;
+    return 1u;
+  }
+  [[nodiscard]] std::vector<g::TextDecodeStep> DecodeBatchPlanned(
+      std::span<const g::TextRunnerDecode> decodes,
+      std::optional<std::uint32_t>,
+      std::span<const std::uint32_t>) const override {
+    return DecodeBatch(decodes);
+  }
+  [[nodiscard]] std::vector<std::uint8_t> EncodePromptContext(
+      const g::TextPromptContext& context) const override {
+    const auto* ctx = dynamic_cast<const NemoChonkPromptContext*>(&context);
+    if (ctx == nullptr)
+      throw std::invalid_argument("invalid NemoChonk prompt context");
+    std::vector<TpWireImage> wire;
+    wire.reserve(ctx->images.size());
+    for (const auto& entry : ctx->images) {
+      if (!entry || !entry->image)
+        throw std::invalid_argument("invalid NemoChonk prompt image entry");
+      wire.push_back({entry->first, entry->image->digest, entry->image->grid,
+                      entry->image->image});
+    }
+    return EncodeTpPromptImages(wire);
+  }
+  [[nodiscard]] std::shared_ptr<const g::TextPromptContext> DecodePromptContext(
+      std::span<const std::uint8_t> bytes) const override {
+    if (!vision_)
+      throw std::invalid_argument(
+          "image input requires the model's mmproj (--mmproj)");
+    auto wire = DecodeTpPromptImages(bytes, max_context_);
+    auto context = std::make_shared<NemoChonkPromptContext>();
+    context->vision_identity = vision_identity_;
+    context->ids = image_ids_;
+    context->images.reserve(wire.size());
+    for (auto& w : wire) {
+      auto entry = std::make_unique<ImageEntry>();
+      entry->first = w.first;
+      entry->image = image_cache_.Decoded(w.digest, [&] {
+        auto dec = std::make_shared<v::DecodedImage>();
+        dec->digest = w.digest;
+        dec->image = std::move(w.image);
+        dec->grid = w.grid;
+        return std::shared_ptr<const v::DecodedImage>(std::move(dec));
+      });
+      context->images.push_back(std::move(entry));
+    }
+    if (!context->images.empty())
+      context->IdentifyImages();
+    return context;
   }
 
   // ---- execution ----
@@ -739,6 +879,7 @@ public:
   void Advance(g::TextRunnerState& state,
                g::TextRunnerToken token) const override {
     auto& st = Require(state);
+    st.pending.reset();
     auto& session = st.session();
     const std::size_t pos = session.position();
     if (pos >= max_context_)
@@ -750,8 +891,8 @@ public:
       const std::lock_guard lock(access_->mutex);
       auto& e = *access_->engine;
       e.Decode(session, std::span<const std::int32_t>(&id, 1), nullptr,
-               st.decode_screen);
-      HipCheck(hipStreamSynchronize(e.stream()), "decode");
+               tp() ? std::nullopt : st.decode_screen);
+      e.Synchronize("decode");
     } catch (...) {
       st.Invalidate();
       throw;
@@ -773,8 +914,10 @@ public:
     std::vector<Session*> sessions;
     std::vector<std::int32_t> ids;
     std::vector<std::exception_ptr*> failures;
-    // One margin for the pass: the widest the sessions need.
-    std::optional<float> screen = 0.0F;
+    // One margin for the pass: the widest the sessions need (unscreened on
+    // TP=2 so Rank 1 matches Rank 0 regardless of per-rank SelectNext calls).
+    std::optional<float> screen =
+        tp() ? std::nullopt : std::optional<float>(0.0F);
     const auto fail = [](const g::TextRunnerAdvance& a) {
       if (a.failure == nullptr)
         throw;
@@ -783,6 +926,7 @@ public:
     for (const auto& a : advances) {
       try {
         auto& st = Require(a.state.get());
+        st.pending.reset();
         Session& session = st.session();
         const std::size_t pos = session.position();
         if (pos >= max_context_)
@@ -793,11 +937,14 @@ public:
         sessions.push_back(&session);
         ids.push_back(static_cast<std::int32_t>(a.token));
         failures.push_back(a.failure);
-        screen =
-            screen && st.decode_screen
-                ? std::optional<float>(std::min(*screen, *st.decode_screen))
-                : std::nullopt;
+        if (!tp())
+          screen = screen && st.decode_screen
+                       ? std::optional<float>(
+                             std::min(*screen, *st.decode_screen))
+                       : std::nullopt;
       } catch (...) {
+        if (tp())
+          throw;
         fail(a);
       }
     }
@@ -806,14 +953,18 @@ public:
     try {
       const std::lock_guard lock(access_->mutex);
       e.DecodeBatch(sessions, ids, screen);
-      HipCheck(hipStreamSynchronize(e.stream()), "batched decode");
+      e.Synchronize("batched decode");
     } catch (...) {
       for (std::size_t i = 0; i < states.size(); ++i) {
         states[i]->Invalidate();
-        if (failures[i] == nullptr)
-          throw;
-        *failures[i] = std::current_exception();
+        if (!tp()) {
+          if (failures[i] == nullptr)
+            throw;
+          *failures[i] = std::current_exception();
+        }
       }
+      if (tp())
+        throw;
       return;
     }
     for (auto* st : states)
@@ -844,18 +995,21 @@ public:
       working.emplace_back(d.sampler.get());
       if (d.max_tokens == 0)
         continue;
+      bool collectives_started = false;
       try {
         auto& st = Require(d.state.get());
         if (!Anchor(st, working[i], steps[i]))
           continue;
         const std::size_t budget = Budget(st, d.max_tokens);
         if (budget == 0) {
+          collectives_started = true;
           Advance(st, steps[i].selections.front().token);
           continue;
         }
         // A guided step's tree reports no logprobs: one token at a time.
         if (working[i].config().logprobs &&
             NemoChonkGuided(working[i], tok_->VocabSize())) {
+          collectives_started = true;
           Advance(st, steps[i].selections.front().token);
           continue;
         }
@@ -865,7 +1019,13 @@ public:
         verifier_samplers[i] =
             CoupledVerifierSampler(working[i].config().logprobs);
         spec.push_back(i);
+      } catch (const sampling::ConstraintRuntimeError&) {
+        if (tp() && collectives_started)
+          throw;
+        steps[i].failure = std::current_exception();
       } catch (...) {
+        if (tp())
+          throw;
         steps[i].failure = std::current_exception();
       }
     }
@@ -909,6 +1069,8 @@ public:
           st.Invalidate();
           steps[i].failure = std::current_exception();
         }
+        if (tp())
+          throw;
         continue;
       }
       for (std::size_t k = 0; k < group.size(); ++k) {
@@ -1003,6 +1165,9 @@ public:
 
 private:
   [[nodiscard]] const Engine& engine() const { return *access_->engine; }
+  [[nodiscard]] bool tp() const noexcept {
+    return engine().tp_world_size() > 1;
+  }
 
   /// The step's first token (SelectNext's), published. False at a stop.
   [[nodiscard]] bool Anchor(NemoChonkState& st, sampling::SamplerState& working,
@@ -1088,8 +1253,8 @@ private:
   [[nodiscard]] g::TextPrefillStep RunPrefill(
       g::TextRunnerState& state, std::span<const g::TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens,
-      std::span<const std::size_t> boundaries,
-      const InPassConsumer& consume) const {
+      std::span<const std::size_t> boundaries, const InPassConsumer& consume,
+      std::optional<std::size_t> planned_rows = std::nullopt) const {
     auto& st = Require(state);
     auto& session = st.session();
     if (offset != session.position())
@@ -1098,7 +1263,12 @@ private:
     if (offset >= prompt.size())
       throw std::logic_error("NemoChonk prefill has no input");
     const std::size_t n =
-        PassTokens(engine(), prompt, offset, max_input_tokens, boundaries);
+        planned_rows.has_value()
+            ? *planned_rows
+            : PassTokens(engine(), prompt, offset, max_input_tokens,
+                         boundaries);
+    if (n == 0 || offset + n > prompt.size() || n > engine().PassLimit())
+      throw std::logic_error("NemoChonk prefill pass size out of range");
     if (offset + n > max_context_)
       throw std::runtime_error("NemoChonk prompt exceeds the context");
     const auto& e0 = engine();
@@ -1130,7 +1300,8 @@ private:
     } clear_rows{session};
     // Layered prefill: the host's decode round runs between block groups
     // without the engine lock (the engine waits for its pass before
-    // yielding, and decode uses its own scratch).
+    // yielding, and decode uses its own scratch). Under TP=2, passes always
+    // finish without mid-pass yield or cancellation so ranks stay in lockstep.
     const PrefillYield yield{static_cast<int>(st.prefill_yield_groups()),
                              [&] {
                                lock.unlock();
@@ -1144,9 +1315,11 @@ private:
                              },
                              st.cancelled};
     const PrefillYield* y =
-        yield.groups >= 2 || yield.cancelled ? &yield : nullptr;
+        !tp() && (yield.groups >= 2 || yield.cancelled) ? &yield : nullptr;
     try {
-      if (boundaries.empty())
+      if (planned_rows.has_value() && boundaries.empty())
+        access_->engine->PrefillFixed(session, ids, last);
+      else if (boundaries.empty())
         access_->engine->Prefill(session, ids, last, y);
       else
         // The captures read the slot (not the engine) under the engine
@@ -1224,7 +1397,7 @@ private:
         HipCheck(hipMemcpyAsync(&value, logits + id, sizeof value,
                                 hipMemcpyDeviceToHost, e.stream()),
                  "argmax logit");
-        HipCheck(hipStreamSynchronize(e.stream()), "argmax logit");
+        e.Synchronize("argmax logit");
       }
       if (id >= 0 && static_cast<std::size_t>(id) < tok_->VocabSize() &&
           std::isfinite(value) &&
@@ -1390,6 +1563,7 @@ private:
   mutable v::ImageCache image_cache_;
   mutable std::mutex vision_mutex_;
   hipStream_t vision_stream_{nullptr};
+  std::string tp_model_identity_;
 };
 
 /// Canonical compatibility identity: everything that changes what a restored
@@ -1424,7 +1598,8 @@ cache::Identity BuildIdentity(const g::TextRunnerOptions& options,
   for (const auto& m : tokenizer.merges)
     feed(m);
   feed(tokenizer.chat_template);
-  const StateLayout layout(engine.config(), engine.has_mtp());
+  const StateLayout layout(engine.config(), engine.has_mtp(),
+                           engine.tp_world_size());
   // The MTP head's rows are cached state: name the sidecar like the trunk.
   std::string speculative = "none";
   if (const auto* mtp = engine.mtp_reader()) {
@@ -1455,10 +1630,11 @@ cache::Identity BuildIdentity(const g::TextRunnerOptions& options,
      << " mqa:" << layout.mqa_blocks() << " gdp:" << layout.gdp_blocks()
      << " chunk_rows:" << kRowsPerChunk << '\n'
      << "max_context=" << engine.max_context() << '\n'
-     << "pass_rows=" << engine.PassLimit()
-     << '\n'
-     // Streamed blocks run unfolded experts: their states differ.
-     << (engine.expert_store() ? "routed_experts=streamed\n" : "")
+     << "pass_rows=" << engine.PassLimit() << '\n';
+  if (engine.tp_world_size() > 1)
+    id << "tp=" << engine.tp_rank() << '/' << engine.tp_world_size() << '\n';
+  // Streamed blocks run unfolded experts: their states differ.
+  id << (engine.expert_store() ? "routed_experts=streamed\n" : "")
      << "speculative=" << speculative << "\nadapters=none\n";
   const auto text = id.str();
   return {text.begin(), text.end()};
@@ -1471,10 +1647,9 @@ std::uint32_t NativeContext(const core::GgufReader& reader) {
       .value_or(1048576);
 }
 
-}  // namespace
-
-std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
-    const ext::TextRunnerOptions& options, std::string* error) {
+std::shared_ptr<ext::TextModelRunner> CreateRunner(
+    const ext::TextRunnerOptions& options,
+    std::shared_ptr<distributed::TpCommunicator> tp_comm, std::string* error) {
   try {
     const auto backend = options.speculative.backend;
     if (backend != ext::TextSpeculativeBackend::kDisabled &&
@@ -1532,9 +1707,11 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
       if (!size_error)
         streaming.other_resident_bytes = bytes;
     }
+    const bool is_tp = tp_comm != nullptr;
     auto access = std::make_shared<EngineAccess>();
-    access->engine = Engine::Load(options.model_path, max_context, &why,
-                                  mtp_path, options.reader, streaming);
+    access->engine =
+        Engine::Load(options.model_path, max_context, &why, mtp_path,
+                     options.reader, streaming, std::move(tp_comm));
     if (!access->engine) {
       if (error)
         *error = "nemochonk: " + why;
@@ -1588,17 +1765,61 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
     // runner advertises that, so requests stop at the length limit.
     const auto context =
         static_cast<std::uint32_t>(access->engine->max_context());
+    const auto spec_opts = NemoChonkSpeculativeOptions(
+        options.speculative.max_draft_tokens,
+        options.speculative.min_draft_tokens);
+    std::string tp_identity;
+    if (is_tp) {
+      tp_identity = "model=" + core::GgufIdentityHex(reader) +
+                    " max_context=" + std::to_string(context) +
+                    " pass_limit=" +
+                    std::to_string(access->engine->PassLimit());
+      if (const auto* mtp = access->engine->mtp_reader()) {
+        tp_identity += " mtp=" + core::GgufIdentityHex(*mtp) +
+                       " max_draft=" +
+                       std::to_string(spec_opts.max_draft_tokens) +
+                       " min_draft=" +
+                       std::to_string(spec_opts.min_draft_tokens);
+      }
+      if (vision)
+        tp_identity += " vision=" + vision->identity();
+    }
     return std::make_shared<NemoChonkRunner>(
         std::move(access), std::move(tok), context, std::move(identity),
-        !fingerprint.empty(),
-        NemoChonkSpeculativeOptions(options.speculative.max_draft_tokens,
-                                    options.speculative.min_draft_tokens),
-        std::move(vision));
+        !fingerprint.empty(), spec_opts,
+        std::move(vision), std::move(tp_identity));
   } catch (const std::exception& e) {
     if (error)
       *error = std::string("nemochonk: ") + e.what();
     return nullptr;
   }
+}
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTextRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  return CreateRunner(options, nullptr, error);
+}
+
+std::shared_ptr<ext::TextModelRunner> CreateNemoChonkTpTextRunner(
+    const ext::TextRunnerOptions& options,
+    const ext::experimental::TpPair& pair, std::string* error) {
+  const auto fail = [&](std::string message) {
+    if (error != nullptr)
+      *error = std::move(message);
+    return nullptr;
+  };
+  if (pair.world_size != 2 || pair.rank > 1 || pair.bootstrap == nullptr)
+    return fail(
+        "nemochonk: TP requires two ranks over an RDMA communicator");
+  auto communicator = gufo::distributed::CreatePairCommunicator(pair, error);
+  if (communicator == nullptr)
+    return nullptr;
+  server::Logger::Info("tp", "event=tp_communicator rank=" +
+                                 std::to_string(pair.rank) + " " +
+                                 communicator->Describe());
+  return CreateRunner(options, std::move(communicator), error);
 }
 
 }  // namespace gufo::models::nemochonk

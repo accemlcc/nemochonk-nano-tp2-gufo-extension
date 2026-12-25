@@ -151,6 +151,7 @@ struct GdpSettleList {
   float* state[kMax];
   float* hist[kMax];
   int n{0};
+  int gdp_heads{24};
   GdpReplay replay{};
   std::size_t log_stride{0};
 };
@@ -228,7 +229,8 @@ void LayerNorm(hipStream_t s, const float* x, int ldx, const float* w,
 /// hist.
 /// x rows have stride ldx; out is [rows][channels].
 void GdpConv(hipStream_t s, const float* x, int ldx, float* hist,
-             const float* w, float* out, int channels, int rows);
+             const float* w, float* out, int channels, int rows,
+             int gdp_heads = 24);
 
 /// Per-row captures of a prompt pass (in-pass checkpoints): after row
 /// rows[i] (pass-relative, ascending), the value goes to dst[i].
@@ -251,20 +253,22 @@ void GdpConvCapture(hipStream_t s, const float* x, int ldx, const float* hist,
 /// beta[rows][72], g[rows][24].
 void GdpPrep(hipStream_t s, const float* proj, int ld_proj, int alpha_off,
              int beta_off, const float* a, const float* dt_bias, float* beta,
-             float* g, int rows);
+             float* g, int rows, int gdp_heads = 24);
 
 /// The delta-product recurrence over `rows` tokens, one token after another:
 /// state [24][64][128] F32 (value row j holds S[:, j]). out [rows][24*64].
 /// A non-null `cap` receives the state after each of its rows.
 void GdpRecur(hipStream_t s, float* state, const float* conv_out,
               const float* beta, const float* g, float* out, int rows,
-              int ldo = 1536, const RowCaptures* cap = nullptr);
+              int ldo = 1536, const RowCaptures* cap = nullptr,
+              int gdp_heads = 24);
 
 /// GdpRecur for prompt passes, the same values bit for bit
 /// (nemochonk_gdp_prefill.hip).
 void GdpRecurPrefill(hipStream_t s, float* state, const float* conv_out,
                      const float* beta, const float* g, float* out, int rows,
-                     int ldo = 1536, const RowCaptures* cap = nullptr);
+                     int ldo = 1536, const RowCaptures* cap = nullptr,
+                     int gdp_heads = 24);
 
 /// out = a + b over n floats.
 void Add(hipStream_t s, const float* a, const float* b, float* out,
@@ -285,12 +289,13 @@ bool GdpDecodeFused(hipStream_t s, const float* proj, int ld_proj, float* hist,
                     const float* dt_bias, float* beta, float* g, float* state,
                     float* out, int ldo, const float* gate, int ld_gate,
                     const float* norm, float eps, unsigned* sync,
-                    const GdpReplay& replay, float* delta);
+                    const GdpReplay& replay, float* delta,
+                    int gdp_heads = 24);
 std::size_t GdpDecodeSyncBytes();
 
 void GdpGateNorm(hipStream_t s, float* o, const float* gate, int ld_gate,
                  const float* norm, int rows, float eps, int ldo = 1536,
-                 _Float16* out16 = nullptr);
+                 _Float16* out16 = nullptr, int gdp_heads = 24);
 
 /// Stores one F32 row per token as F16 at cache rows [pos0, pos0 + rows).
 void StoreF16Rows(hipStream_t s, const float* x, int ldx, __half* cache,
@@ -368,7 +373,7 @@ void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
                const __half* v_cache, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
                float* out, int ldo = 4096, float* scratch = nullptr,
-               int tree_mode = 0);
+               int tree_mode = 0, int n_heads = 16);
 
 /// Router: p = sigmoid(logits); the top 10 of p + bias (ties: lower id);
 /// weights = p / max(sum p, 6.1035e-5) * scale. ids/weights [rows][10].
@@ -386,6 +391,11 @@ void MoeUp(hipStream_t s, const Mxfp4Experts& up, const float* latent,
 void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
              const std::int32_t* ids, const float* weights, float* yslot,
              const float* norm_w, float* latn, int ldo, float eps, int rows);
+/// MoeDown + slot combine without RmsNorm (for TP=2 AllReduce before norm):
+/// writes combined partial latent [rows][768] into `out`.
+void MoeDownCombine(hipStream_t s, const Mxfp4Experts& down, const float* h,
+                    const std::int32_t* ids, const float* weights, float* yslot,
+                    float* out, int rows);
 
 /// Index of the largest value of each row (lowest index on ties).
 /// With non-null `prob`, also the softmax probability of each argmax over
@@ -406,6 +416,12 @@ void TopRow(hipStream_t s, const float* x, int n, int k, std::int32_t* ids,
 /// stride ldq) and d.
 void RepackQ8(hipStream_t s, const void* raw, std::int8_t* qs, __half* d,
               std::size_t blocks, int k, int ldq);
+/// Repacks a column slice [col_begin, col_begin + k_local) of an [n, k_full]
+/// raw Q8_0 tensor into an [n, k_local] Q8Matrix (col_begin, k_local multiples
+/// of 32).
+void RepackQ8ColSlice(hipStream_t s, const void* raw, std::int8_t* qs,
+                      __half* d, int n, int k_full, int col_begin, int k_local,
+                      int ldq);
 /// Columns of the matrices that PackQ8Tails takes, and the bytes behind a
 /// row's codes that its packed scales fill.
 inline constexpr int kQ8TailCols = 3072, kQ8TailBytes = 128;
@@ -418,10 +434,20 @@ inline constexpr int kQ8TailCols = 3072, kQ8TailBytes = 128;
 /// Repacks raw MXFP4 blocks (17 bytes: E8M0, 16 nibble bytes) into SoA.
 void RepackMxfp4(hipStream_t s, const void* raw, std::uint8_t* qs,
                  std::uint8_t* e, std::size_t blocks, int n, int k);
+/// Repacks a row slice [row_begin, row_begin + n_local) of `experts` experts
+/// (placed at expert_offset.. in destination) into chunk-major SoA.
+void RepackMxfp4RowSlice(hipStream_t s, const void* raw, std::uint8_t* qs,
+                         std::uint8_t* e, int experts, int expert_offset,
+                         int n_full, int row_begin, int n_local, int k);
 /// Repacks raw MXFP4 blocks into the paired order (Mxfp4PairIndex):
 /// qs holds blocks * 16 bytes, e blocks bytes.
 void RepackMxfp4Pairs(hipStream_t s, const void* raw, std::uint8_t* qs,
                       std::uint8_t* e, std::size_t blocks, int n, int k);
+/// Repacks a column slice [col_begin, col_begin + k_local) of `experts`
+/// experts (placed at expert_offset.. in destination) into paired order.
+void RepackMxfp4PairsColSlice(hipStream_t s, const void* raw, std::uint8_t* qs,
+                              std::uint8_t* e, int experts, int expert_offset,
+                              int n, int k_full, int col_begin, int k_local);
 
 /// Lossless in-place 2-bit delta packing of E8M0 scales for k == 768
 /// chunk-major MXFP4 experts (up_exps): when every (expert, row) has all
@@ -432,4 +458,19 @@ bool TryPackMxfp4E2(hipStream_t s, Mxfp4Experts& w, int experts);
 /// F32 -> BF16 (round to nearest even); sets *inexact when any value changes.
 void ToBf16(hipStream_t s, const float* x, std::uint16_t* y, std::size_t n,
             int* inexact);
+
+/// Stages `rows` x `cols` (from stride `ld`, both multiples of 4) into a
+/// packed BF16 send window for the TP=2 all-reduce, then publishes
+/// `value` in `ready` once every block reaches system scope (matching
+/// gufo::distributed::StagePartial).
+void StagePartialBf16(hipStream_t s, const float* partial, std::uint16_t* send,
+                      int rows, int cols, int ld, std::uint32_t* arrivals,
+                      std::uint64_t* ready, const std::uint64_t* arrived,
+                      std::uint64_t value, std::uint64_t failed_value);
+
+/// Adds a packed BF16 peer partial (`rows` x `cols`) to `data` (stride `ld`),
+/// rounding local values with the same BF16 RNE conversion so Rank 0 and
+/// Rank 1 compute bit-identical commutative sums.
+void AddPeerPartialBf16(hipStream_t s, const std::uint16_t* peer, float* data,
+                        int rows, int cols, int ld);
 }  // namespace gufo::models::nemochonk::hipk

@@ -205,6 +205,32 @@ if(TARGET nemochonk_nano_recurrence_test)
     LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
 endif()
 
+# Host test of TP=2 partition geometry, TP-aware state layout and prompt
+# context wire codec. No GPU or model.
+gufo_extension_target(
+  NAME nemochonk_nano_tp_test
+  SOURCES tests/nemochonk_tp_test.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip gufo_nemochonk_nano hip::host
+)
+if(TARGET nemochonk_nano_tp_test)
+  add_test(NAME nemochonk_nano.tp COMMAND nemochonk_nano_tp_test)
+  set_tests_properties(nemochonk_nano.tp PROPERTIES
+    LABELS "hip;nemochonk-nano")
+endif()
+
+# GPU test: TP=2 packed BF16 all-reduce kernels (RNE edge cases, rank-to-rank
+# commutativity, failed_value abort, alignment/bounds validation). No model.
+gufo_extension_target(
+  NAME nemochonk_nano_tp_kernels_test
+  SOURCES tests/nemochonk_tp_kernels_test.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
+)
+if(TARGET nemochonk_nano_tp_kernels_test)
+  add_test(NAME nemochonk_nano.tp_kernels COMMAND nemochonk_nano_tp_kernels_test)
+  set_tests_properties(nemochonk_nano.tp_kernels PROPERTIES
+    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+endif()
+
 # Host test of coupled (Gumbel-max) sampling: token frequencies against
 # softmax over the min-p set, independence across positions and seeds, the
 # uniforms, and the draft pick. No GPU or model.

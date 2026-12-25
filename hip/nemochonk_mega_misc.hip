@@ -637,12 +637,7 @@ constexpr int kMaxRows = 16;
 __device__ unsigned g_attn_sync[kMaxRows][2];
 
 constexpr int kAttnThreads = 512;
-constexpr int kKeyGroups = kAttnThreads / 256;  // waves 8 g ... 8 g + 7
-constexpr int kWaveKeys = kSplitKeys / kKeyGroups;
 constexpr int kKeyPasses = kSplitKeys * 32 / kAttnThreads;
-constexpr int kHeadsPerThread = kHeads * kHeadDim / kAttnThreads;
-constexpr int kPvHeads = kHeadsPerThread / 2;  // with two dims a thread
-constexpr int kCombineBlocks = kHeads / (kAttnThreads / kHeadDim);
 
 /// The keys row t attends to, in order: its selection, or every position up
 /// to its own. A tree's row 3 stands after row tree_mode - 1, so its own key
@@ -673,32 +668,39 @@ KeysOf(int t, int pos0, const std::int32_t* __restrict__ sel,
 /// Split `sp` of token t's keys, computed by 512 threads:
 /// the split's ids, then all its keys and values load at once (keys to LDS;
 /// values to registers, then over the keys in LDS once the dots are done);
-/// wave w takes the dots of heads 2 (w % 8), 2 (w % 8) + 1 with keys
-/// 32 (w / 8) ... + 31, each one in-order chain and WaveSum.
-/// The four 16-key tiles then run the online softmax: its tile
-/// maxima, running maximum, corrections and exponentials (each the same expf
-/// of the same operands, computed in parallel), its in-order tile sums, and
-/// each output's value sum in key order (thread (g, d2) takes heads
-/// 4 g ... 4 g + 3 of dims 2 d2, 2 d2 + 1).
+/// wave w takes the dots of heads 2 (w % kPairGroups), 2 (w % kPairGroups) + 1
+/// with its key group, each one in-order chain and WaveSum.
+/// The four 16-key tiles then run the online softmax and value sum in key
+/// order.
+template<int kH>
 struct AttnLds {
   __attribute__((aligned(16))) __half ks[kSplitKeys][kHeadDim + 8];
-  __attribute__((aligned(16))) float scores[kHeads][kSplitKeys + 4];
+  __attribute__((aligned(16))) float scores[kH][kSplitKeys + 4];
   int key_s[kSplitKeys];
-  float tmax[kTiles][kHeads];
-  float m_run[kTiles][kHeads];
-  float corr_s[kTiles][kHeads];
-  float m_s[kHeads];
-  float l_s[kHeads];
+  float tmax[kTiles][kH];
+  float m_run[kTiles][kH];
+  float corr_s[kTiles][kH];
+  float m_s[kH];
+  float l_s[kH];
 };
 
-template<bool kFull>
-__device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
-                                           int j_begin,
+template<bool kFull, int kH>
+__device__ __forceinline__ void SplitBlock(AttnLds<kH>& L, int sp, int t,
+                                           int cnt, int j_begin,
                                            const float* __restrict__ q, int ldq,
                                            const __half* __restrict__ kc,
                                            const __half* __restrict__ vc,
                                            const RowKeys& keys, int rows,
                                            float* __restrict__ part) {
+  constexpr int kPairGroups = kH / 2;
+  constexpr int kKeyGroups = (kAttnThreads / kWave) / kPairGroups;
+  constexpr int kWaveKeys = kSplitKeys / kKeyGroups;
+  constexpr int kHeadsPerThread = kH * kHeadDim / kAttnThreads;
+  constexpr int kPvHeads = kHeadsPerThread / 2;  // with two dims a thread
+  static_assert(kH % 2 == 0 && (kAttnThreads / kWave) % kPairGroups == 0 &&
+                    kSplitKeys % kKeyGroups == 0 &&
+                    (kH * kHeadDim) % (2 * kAttnThreads) == 0,
+                "attention split layout");
   auto& ks = L.ks;
   auto& scores = L.scores;
   auto& key_s = L.key_s;
@@ -715,7 +717,7 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
     const int j = j_begin + (kFull ? tid : min(tid, cnt - 1));
     key_s[tid] = keys[j];
   }
-  const int hp = wave % 8, kg = wave / 8;
+  const int hp = wave % kPairGroups, kg = wave / kPairGroups;
   const float* qr = q + static_cast<std::size_t>(t) * ldq;
   float qv[2][8];
 #pragma unroll
@@ -777,7 +779,7 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
     *reinterpret_cast<uint4*>(&ks[row_k + r * (kAttnThreads / 32)][col_d]) =
         vreg[r];
   // Tile maxima (fmaxf: the order does not matter).
-  if (tid < kHeads * kTiles) {
+  if (tid < kH * kTiles) {
     const int h = tid / kTiles, tt = tid % kTiles;
     const int u_count = kFull ? kTile : min(kTile, cnt - tt * kTile);
     float mt = -INFINITY;
@@ -786,7 +788,7 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
     tmax[tt][h] = mt;
   }
   __syncthreads();
-  if (tid < kHeads) {
+  if (tid < kH) {
     float m_old = -INFINITY;
     for (int tt = 0; tt < tiles; ++tt) {
       const float m_new = fmaxf(m_old, tmax[tt][tid]);
@@ -797,13 +799,13 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
   }
   __syncthreads();
 #pragma unroll
-  for (int e = tid; e < kHeads * kSplitKeys; e += kAttnThreads) {
+  for (int e = tid; e < kH * kSplitKeys; e += kAttnThreads) {
     const int h = e / kSplitKeys, u = e % kSplitKeys;
     if (kFull || u < cnt)
       scores[h][u] = expf(scores[h][u] - m_run[u / kTile][h]);
   }
   __syncthreads();
-  if (tid < kHeads) {
+  if (tid < kH) {
     float l = 0.0f;
     for (int tt = 0; tt < tiles; ++tt) {
       const int u_count = kFull ? kTile : min(kTile, cnt - tt * kTile);
@@ -816,8 +818,8 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
     l_s[tid] = l;
   }
 
-  // Thread (head group hg, dim pair d2): heads 4 hg ... 4 hg + 3 of dims
-  // 2 d2, 2 d2 + 1, each a sum over the keys in order.
+  // Thread (head group hg, dim pair d2): kPvHeads heads of dims 2 d2, 2 d2 + 1,
+  // each a sum over the keys in order.
   const int d2 = tid % (kHeadDim / 2), hg = tid / (kHeadDim / 2);
   float acc[kPvHeads][2] = {};
 #pragma unroll
@@ -848,8 +850,8 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
   __syncthreads();
 
   float* out_base =
-      part + (static_cast<std::size_t>(sp) * rows + t) * kHeads * kStride;
-  if (tid < kHeads) {
+      part + (static_cast<std::size_t>(sp) * rows + t) * kH * kStride;
+  if (tid < kH) {
     out_base[tid * kStride] = m_s[tid];
     out_base[tid * kStride + 1] = l_s[tid];
   }
@@ -863,6 +865,7 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
 
 /// The splits of token t combined for heads 2 c, 2 c + 1
 /// (thread (head, dim)).
+template<int kH>
 __device__ __forceinline__ void CombineBlock(int c, int t,
                                              const float* __restrict__ part,
                                              int rows, float* __restrict__ out,
@@ -875,7 +878,7 @@ __device__ __forceinline__ void CombineBlock(int c, int t,
   const int h = c * kBlockHeads + hh;
   if (dd < kSplits) {
     const float* p =
-        part + (static_cast<std::size_t>(dd) * rows + t) * kHeads * kStride +
+        part + (static_cast<std::size_t>(dd) * rows + t) * kH * kStride +
         h * kStride;
     ms[hh][dd] = p[0];
     ls[hh][dd] = p[1];
@@ -902,24 +905,27 @@ __device__ __forceinline__ void CombineBlock(int c, int t,
     if (w == 0.0f)
       continue;
     const float* p =
-        part + (static_cast<std::size_t>(s) * rows + t) * kHeads * kStride +
+        part + (static_cast<std::size_t>(s) * rows + t) * kH * kStride +
         h * kStride;
     acc = fmaf(p[2 + dd], w, acc);
   }
   out[static_cast<std::size_t>(t) * ldo + h * kHeadDim + dd] = acc * ms[hh][0];
 }
 
-/// Block b of token t (32 splits + 8 combine blocks): blocks below 32 are its
-/// splits, the rest its combine blocks, which wait for the token's 32 splits
-/// (lower block indices, dispatched first). The last combine block of a
-/// token resets its counters.
+/// Block b of token t (32 splits + kCombineBlocks combine blocks): blocks
+/// below 32 are its splits, the rest its combine blocks, which wait for the
+/// token's 32 splits (lower block indices, dispatched first). The last combine
+/// block of a token resets its counters.
+template<int kH>
 __device__ __forceinline__ void AttnBlock(
-    AttnLds& lds, int b, int t, const float* __restrict__ q, int ldq,
+    AttnLds<kH>& lds, int b, int t, const float* __restrict__ q, int ldq,
     const __half* __restrict__ kc, const __half* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
     unsigned* sync) {
+  constexpr int kHeadsPerThread = kH * kHeadDim / kAttnThreads;
+  constexpr int kCombineBlocks = kH / (kAttnThreads / kHeadDim);
   if (b < kSplits) {
     const RowKeys keys = KeysOf(t, pos0, sel, count, sel_ld, tree_mode);
     const int n = keys.n;
@@ -928,8 +934,8 @@ __device__ __forceinline__ void AttnBlock(
     const int cnt = min(n, j_begin + chunk) - j_begin;
     if (cnt <= 0) {
       float* out_base =
-          part + (static_cast<std::size_t>(b) * rows + t) * kHeads * kStride;
-      if (threadIdx.x < kHeads) {
+          part + (static_cast<std::size_t>(b) * rows + t) * kH * kStride;
+      if (threadIdx.x < kH) {
         out_base[threadIdx.x * kStride] = -INFINITY;
         out_base[threadIdx.x * kStride + 1] = 0.0f;
       }
@@ -938,11 +944,11 @@ __device__ __forceinline__ void AttnBlock(
       for (int i = 0; i < kHeadsPerThread; ++i)
         out_base[(hg * kHeadsPerThread + i) * kStride + 2 + d] = 0.0f;
     } else if (cnt == kSplitKeys) {
-      SplitBlock<true>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
-                       part);
+      SplitBlock<true, kH>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
+                           part);
     } else {
-      SplitBlock<false>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
-                        part);
+      SplitBlock<false, kH>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
+                            part);
     }
     __threadfence();
     __syncthreads();
@@ -954,7 +960,7 @@ __device__ __forceinline__ void AttnBlock(
     WaitCount(&sync[0], kSplits);
   __syncthreads();
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  CombineBlock(b - kSplits, t, part, rows, out, ldo);
+  CombineBlock<kH>(b - kSplits, t, part, rows, out, ldo);
   __syncthreads();
   if (threadIdx.x == 0 && Signal(&sync[1]) == kCombineBlocks - 1) {
     sync[0] = 0;
@@ -962,13 +968,15 @@ __device__ __forceinline__ void AttnBlock(
   }
 }
 
+template<int kH>
 __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
     const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
     const __half* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode) {
-  __shared__ AttnLds lds;
+  constexpr int kCombineBlocks = kH / (kAttnThreads / kHeadDim);
+  __shared__ AttnLds<kH> lds;
   // Every token's splits first, then the combine blocks (each waiting only
   // on its token's splits, all at lower block indices), so no combine block
   // holds a slot a split still needs.
@@ -976,20 +984,22 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
   const int t = b < nsplit ? b / kSplits : (b - nsplit) / kCombineBlocks;
   const int ab =
       b < nsplit ? b % kSplits : kSplits + (b - nsplit) % kCombineBlocks;
-  AttnBlock(lds, ab, t, q, ldq, kc, vc, pos0, sel, count, sel_ld, rows, part,
-            out, ldo, tree_mode, g_attn_sync[t]);
+  AttnBlock<kH>(lds, ab, t, q, ldq, kc, vc, pos0, sel, count, sel_ld, rows,
+                part, out, ldo, tree_mode, g_attn_sync[t]);
 }
 
 /// AttentionSplitCombineKernel over lanes: blocks [0, 32 rows) are the
 /// splits of batch row b / 32, the rest the combine blocks of row
-/// (b - 32 rows) / 8; each runs AttnBlock for its lane's operands, with the
-/// lane's rows and its own part region, as the lane's launch does.
+/// (b - 32 rows) / kCombineBlocks; each runs AttnBlock for its lane's operands,
+/// with the lane's rows and its own part region, as the lane's launch does.
+template<int kH>
 __global__ __launch_bounds__(kAttnThreads) void AttentionLanesKernel(
     const float* __restrict__ q, int ldq, AttnLanes lanes,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo) {
-  __shared__ AttnLds lds;
+  constexpr int kCombineBlocks = kH / (kAttnThreads / kHeadDim);
+  __shared__ AttnLds<kH> lds;
   const int b = blockIdx.x, nsplit = kSplits * rows;
   const int t = b < nsplit ? b / kSplits : (b - nsplit) / kCombineBlocks;
   const int ab =
@@ -999,11 +1009,11 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionLanesKernel(
     ++l;
   const AttnLane& L = lanes.lane[l];
   const std::size_t r0 = static_cast<std::size_t>(L.row0);
-  AttnBlock(lds, ab, t - L.row0, q + r0 * ldq, ldq, L.k_cache, L.v_cache,
-            L.pos0, L.sparse ? sel + r0 * sel_ld : nullptr,
-            L.sparse ? count + r0 : nullptr, sel_ld, L.rows,
-            part + r0 * kSplits * kHeads * kStride, out + r0 * ldo, ldo, 0,
-            g_attn_sync[t]);
+  AttnBlock<kH>(lds, ab, t - L.row0, q + r0 * ldq, ldq, L.k_cache, L.v_cache,
+                L.pos0, L.sparse ? sel + r0 * sel_ld : nullptr,
+                L.sparse ? count + r0 : nullptr, sel_ld, L.rows,
+                part + r0 * kSplits * kH * kStride, out + r0 * ldo, ldo, 0,
+                g_attn_sync[t]);
 }
 
 }  // namespace
@@ -1042,7 +1052,7 @@ unsigned TopKSmallLanes(hipStream_t s, const TopKLanes& lanes, int k,
 bool AttentionSplitCombineLanes(hipStream_t s, const float* q, int ldq,
                                 const AttnLanes& lanes, const std::int32_t* sel,
                                 const std::int32_t* count, int sel_ld,
-                                float* out, int ldo, float* part) {
+                                float* out, int ldo, float* part, int n_heads) {
   if (lanes.n < 1 || lanes.n > kAttnMaxLanes || part == nullptr)
     return false;
   int rows = 0;
@@ -1055,10 +1065,21 @@ bool AttentionSplitCombineLanes(hipStream_t s, const float* q, int ldq,
   }
   if (rows > kMaxRows)
     return false;
-  AttentionLanesKernel<<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0,
-                         s>>>(q, ldq, lanes, sel, count, sel_ld, rows, part,
-                              out, ldo);
-  return true;
+  if (n_heads == 16) {
+    constexpr int kCombineBlocks = 16 / (kAttnThreads / kHeadDim);
+    AttentionLanesKernel<16>
+        <<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0, s>>>(
+            q, ldq, lanes, sel, count, sel_ld, rows, part, out, ldo);
+    return true;
+  }
+  if (n_heads == 8) {
+    constexpr int kCombineBlocks = 8 / (kAttnThreads / kHeadDim);
+    AttentionLanesKernel<8>
+        <<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0, s>>>(
+            q, ldq, lanes, sel, count, sel_ld, rows, part, out, ldo);
+    return true;
+  }
+  return false;
 }
 
 bool RmsNormRows(hipStream_t s, const float* x, int ldx, const float* w,
@@ -1146,18 +1167,30 @@ bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
                            const __half* k_cache, const __half* v_cache,
                            int pos0, int rows, const std::int32_t* sel,
                            const std::int32_t* count, int sel_ld, float* out,
-                           int ldo, float* part, int tree_mode) {
+                           int ldo, float* part, int tree_mode, int n_heads) {
   // A split holds at most 64 keys when the token has at most 2,048: every
   // sparse selection, and dense rows up to position 2,047.
   if (rows <= 0 || rows > kMaxRows || part == nullptr)
     return false;
   if (sel == nullptr && pos0 + rows > kSplits * kSplitKeys)
     return false;
-  AttentionSplitCombineKernel<<<(kSplits + kCombineBlocks) * rows, kAttnThreads,
-                                0, s>>>(q, ldq, k_cache, v_cache, pos0, sel,
-                                        count, sel_ld, rows, part, out, ldo,
-                                        tree_mode);
-  return true;
+  if (n_heads == 16) {
+    constexpr int kCombineBlocks = 16 / (kAttnThreads / kHeadDim);
+    AttentionSplitCombineKernel<16>
+        <<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0, s>>>(
+            q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, rows, part, out,
+            ldo, tree_mode);
+    return true;
+  }
+  if (n_heads == 8) {
+    constexpr int kCombineBlocks = 8 / (kAttnThreads / kHeadDim);
+    AttentionSplitCombineKernel<8>
+        <<<(kSplits + kCombineBlocks) * rows, kAttnThreads, 0, s>>>(
+            q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, rows, part, out,
+            ldo, tree_mode);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace gufo::models::nemochonk::hipk

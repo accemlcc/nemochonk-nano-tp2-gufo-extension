@@ -2386,7 +2386,7 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
     const __half* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, float* __restrict__ out,
-    int ldo) {
+    int ldo, int n_heads) {
   __shared__ __attribute__((aligned(16))) AttnLds<Split> L;
   const int t = blockIdx.x;
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
@@ -2402,7 +2402,9 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
     for (int i = 0; i < 4; ++i) {
       const int f = tid + i * 256;  // float4 index
       const int h = f / (kHeadDim / 4), d = (f % (kHeadDim / 4)) * 4;
-      const float4 v = *reinterpret_cast<const float4*>(qr + h * kHeadDim + d);
+      const float4 v = h < n_heads
+                           ? *reinterpret_cast<const float4*>(qr + h * kHeadDim + d)
+                           : float4{0.0f, 0.0f, 0.0f, 0.0f};
       const float a[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -2627,9 +2629,11 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const int h = 2 * e + hi;
-      const float v =
-          Split ? o[jt][e] + ol[jt][e] * (1.0f / 2048.0f) : o[jt][e];
-      out[static_cast<std::size_t>(t) * ldo + h * kHeadDim + d] = v / L.l[h];
+      if (h < n_heads) {
+        const float v =
+            Split ? o[jt][e] + ol[jt][e] * (1.0f / 2048.0f) : o[jt][e];
+        out[static_cast<std::size_t>(t) * ldo + h * kHeadDim + d] = v / L.l[h];
+      }
     }
   }
 }
@@ -3141,15 +3145,17 @@ void AttentionPrefill(hipStream_t s, const float* q, int ldq,
                       const __half* k_cache, const __half* v_cache, int pos0,
                       int rows, const std::int32_t* sel,
                       const std::int32_t* count, int sel_ld, float* out,
-                      ActPrecision p, int ldo) {
+                      ActPrecision p, int ldo, int n_heads) {
   if (rows <= 0)
     return;
+  if (n_heads <= 0 || n_heads > kHeads)
+    throw std::invalid_argument("nemochonk: unsupported attention head count");
   if (p == ActPrecision::kF16x2)
     AttentionPrefillKernel<true><<<rows, 256, 0, s>>>(
-        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo, n_heads);
   else
     AttentionPrefillKernel<false><<<rows, 256, 0, s>>>(
-        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo, n_heads);
 }
 
 }  // namespace gufo::models::nemochonk::hipk

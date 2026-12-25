@@ -295,15 +295,16 @@ __global__ __launch_bounds__(256) void LayerNormKernel(
     o[i] = fmaf((xr[i] - mean) * scale, w[i], b[i]);
 }
 
+template<int kH>
 __global__ __launch_bounds__(kWave* kConvWaves) void GdpConvKernel(
     const float* __restrict__ x, int ldx, float* __restrict__ hist,
     const float* __restrict__ w, float* __restrict__ out, int channels,
     int rows) {
-  GdpConvWave(static_cast<int>(blockIdx.x) * kConvWaves +
-                  static_cast<int>(threadIdx.x) / kWave,
-              static_cast<int>(blockIdx.y),
-              static_cast<int>(threadIdx.x) % kWave, gridDim.y == 1, x, ldx,
-              hist, w, out, channels, rows);
+  GdpConvWave<false, kH>(static_cast<int>(blockIdx.x) * kConvWaves +
+                             static_cast<int>(threadIdx.x) / kWave,
+                         static_cast<int>(blockIdx.y),
+                         static_cast<int>(threadIdx.x) % kWave, gridDim.y == 1,
+                         x, ldx, hist, w, out, channels, rows);
 }
 
 /// The history after `rows` >= 3 inputs: their last three.
@@ -339,22 +340,24 @@ __global__ __launch_bounds__(256) void GdpConvCaptureKernel(
                                   : hist[(3 + r) * channels + ch];
 }
 
+template<int kH>
 __global__ __launch_bounds__(32) void GdpPrepKernel(
     const float* __restrict__ proj, int ld_proj, int alpha_off, int beta_off,
     const float* __restrict__ a, const float* __restrict__ dt_bias,
     float* __restrict__ beta, float* __restrict__ g) {
-  GdpPrepRow(static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x), proj,
-             ld_proj, alpha_off, beta_off, a, dt_bias, beta, g);
+  GdpPrepRow<kH>(static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x),
+                 proj, ld_proj, alpha_off, beta_off, a, dt_bias, beta, g);
 }
 
+template<int kH>
 __global__ __launch_bounds__(kRecurThreads) void GdpRecurKernel(
     float* __restrict__ state, const float* __restrict__ conv,
     const float* __restrict__ beta, const float* __restrict__ g,
     float* __restrict__ out, int ldo, int rows) {
   __shared__ __attribute__((aligned(16))) float red[kRecurThreads];
-  GdpRecurBlock(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
-                static_cast<int>(threadIdx.x), red, state, conv, beta, g, out,
-                ldo, rows);
+  GdpRecurBlock<kRecurAhead, std::nullptr_t, kH>(
+      static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+      static_cast<int>(threadIdx.x), red, state, conv, beta, g, out, ldo, rows);
 }
 
 /// grid (heads, rows), one wave: GdpGateNormHead.
@@ -377,6 +380,7 @@ constexpr int kGdpSyncWords = 2 + kGdpHeads;
 /// separate kernels compute: the same per-wave code on the same inputs.
 /// The last recurrence block resets the counters for the next launch.
 /// The recurrence applies `replay`'s rows before it waits.
+template<int kH>
 __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
     const float* __restrict__ proj, int ld_proj, float* __restrict__ hist,
     const float* __restrict__ w, float* __restrict__ conv, int channels,
@@ -400,14 +404,14 @@ __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
     return __shfl(old, 0);
   };
   if (b < nconv) {
-    GdpConvWave<true>(b, 0, lane, delta == nullptr, proj, ld_proj, hist, w,
-                      conv, channels, rows, tree_mode, replay);
+    GdpConvWave<true, kH>(b, 0, lane, delta == nullptr, proj, ld_proj, hist, w,
+                          conv, channels, rows, tree_mode, replay);
     (void)signal(sync);
     return;
   }
   if (b < nconv + rows) {
-    GdpPrepRow(b - nconv, lane, proj, ld_proj, alpha_off, beta_off, a, dt_bias,
-               beta, g);
+    GdpPrepRow<kH>(b - nconv, lane, proj, ld_proj, alpha_off, beta_off, a,
+                   dt_bias, beta, g);
     (void)signal(sync);
     return;
   }
@@ -422,9 +426,9 @@ __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
     __syncthreads();
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
   };
-  GdpRecurBlock<1>(h, by, lane, red, state, conv, beta, g, out, ldo, rows,
-                   tree_mode,
-                   GdpRecurLog<decltype(ready)>{replay, delta, parent, ready});
+  GdpRecurBlock<1, GdpRecurLog<decltype(ready)>, kH>(
+      h, by, lane, red, state, conv, beta, g, out, ldo, rows, tree_mode,
+      GdpRecurLog<decltype(ready)>{replay, delta, parent, ready});
   if (signal(sync + 2 + h) == kRecurBlocksPerHead - 1) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (int t = 0; t < rows; ++t)
@@ -433,7 +437,7 @@ __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
       sync[2 + h] = 0;
   }
   if (signal(sync + 1) ==
-          static_cast<unsigned>(kGdpHeads * kRecurBlocksPerHead) - 1 &&
+          static_cast<unsigned>(kH * kRecurBlocksPerHead) - 1 &&
       lane == 0) {
     sync[0] = 0;
     sync[1] = 0;
@@ -442,7 +446,7 @@ __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
 
 // ---- attention -------------------------------------------------------------
 
-constexpr int kHeads = 16, kHeadDim = 256, kIdxHeads = 4, kIdxDim = 128;
+constexpr int kHeadDim = 256, kIdxHeads = 4, kIdxDim = 128;
 constexpr int kMaxKeys = 2048;
 
 __global__ __launch_bounds__(256) void StoreF16Kernel(
@@ -3043,9 +3047,10 @@ __device__ inline void MoeRowDotGroup(
   }
 }
 
-/// MoeUpKernel over the entries grouped by expert: grid (4096 / 32,
+/// MoeUpKernel over the entries grouped by expert: grid (kEff / 32,
 /// rows * 10), block y the group MoeGroupEntries gives it.
-template<int M = kMoeGroup, bool kE2 = false, bool kRaw = false>
+template<int M = kMoeGroup, bool kE2 = false, bool kRaw = false,
+         int kEff = kExpertFf>
 __global__ __launch_bounds__(kMoeUpGroupWaves* kWave) void MoeUpGroupKernel(
     const std::uint8_t* __restrict__ qs, const std::uint8_t* __restrict__ ex,
     const uint2* __restrict__ e2, const float* __restrict__ latent,
@@ -3065,16 +3070,16 @@ __global__ __launch_bounds__(kMoeUpGroupWaves* kWave) void MoeUpGroupKernel(
                         kLatent;
   const int row0 = blockIdx.x * kWave;
   float v[M];
-  MoeRowDotGroup<kExpertFf, kLatent, kMoeUpGroupWaves, M, kE2, kRaw>(
+  MoeRowDotGroup<kEff, kLatent, kMoeUpGroupWaves, M, kE2, kRaw>(
       qs, ex, e2, ids[blockIdx.y], row0, x, m, v, table);
   if (threadIdx.x < kWave)
     for (int p = 0; p < m; ++p)
-      h[static_cast<std::size_t>(entry[p]) * kExpertFf + row0 + threadIdx.x] =
+      h[static_cast<std::size_t>(entry[p]) * kEff + row0 + threadIdx.x] =
           Relu2(v[p]);
 }
 
-/// grid (4096 / 32, 10, rows), kMoeUpWaves waves.
-template<bool kE2 = false, bool kRaw = false>
+/// grid (kEff / 32, 10, rows), kMoeUpWaves waves.
+template<bool kE2 = false, bool kRaw = false, int kEff = kExpertFf>
 __global__ __launch_bounds__(kMoeUpWaves* kWave) void MoeUpKernel(
     const std::uint8_t* __restrict__ qs, const std::uint8_t* __restrict__ ex,
     const uint2* __restrict__ e2, const float* __restrict__ latent,
@@ -3083,11 +3088,11 @@ __global__ __launch_bounds__(kMoeUpWaves* kWave) void MoeUpKernel(
   const int t = blockIdx.z, slot = blockIdx.y;
   const int e = ids[t * kUsed + slot];
   const int row0 = blockIdx.x * kWave;
-  const float v = MoeRowDot<kExpertFf, kLatent, kMoeUpWaves, kE2, kRaw>(
+  const float v = MoeRowDot<kEff, kLatent, kMoeUpWaves, kE2, kRaw>(
       qs, ex, e2, e, row0, latent + static_cast<std::size_t>(t) * kLatent,
       table);
   if (threadIdx.x < kWave)
-    h[(static_cast<std::size_t>(t) * kUsed + slot) * kExpertFf + row0 +
+    h[(static_cast<std::size_t>(t) * kUsed + slot) * kEff + row0 +
       threadIdx.x] = Relu2(v);
 }
 
@@ -3102,12 +3107,12 @@ constexpr int kMoeDownRows = 4 * kWave;
 /// exactly (x is zero there), so every output keeps MoeRowDot's arithmetic
 /// (Mxfp4Dot's FMA order, the same chunk and wave sums) with a quarter of
 /// the weight bytes on ReLU^2 inputs.
-template<int M>
+template<int M, int kEff = kExpertFf>
 __device__ inline void MoeDownPairsDot(const std::uint8_t* __restrict__ qs,
                                        const std::uint8_t* __restrict__ ex,
                                        int e, int row0, const float* const* x,
                                        int m, float (*v)[4]) {
-  constexpr int kN = kLatent, kb = kExpertFf / 32, nc = kb / 4;
+  constexpr int kN = kLatent, kb = kEff / 32, nc = kb / 4;
   constexpr int kW = kMoeDownWaves;
   static_assert(nc % kW == 0, "chunks split evenly across waves");
   __shared__ float part[kW][4][kWave];
@@ -3239,6 +3244,7 @@ __device__ inline void MoeDownPairsDot(const std::uint8_t* __restrict__ qs,
 }
 
 /// grid (768 / 128, 10, rows), kMoeDownWaves waves.
+template<int kEff = kExpertFf>
 __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownKernel(
     const std::uint8_t* __restrict__ qs, const std::uint8_t* __restrict__ ex,
     const float* __restrict__ h, const std::int32_t* __restrict__ ids,
@@ -3247,9 +3253,9 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownKernel(
   const int e = ids[t * kUsed + slot];
   const int row0 = blockIdx.x * kMoeDownRows;
   const std::size_t entry = static_cast<std::size_t>(t) * kUsed + slot;
-  const float* x[1] = {h + entry * kExpertFf};
+  const float* x[1] = {h + entry * kEff};
   float v[1][4];
-  MoeDownPairsDot<1>(qs, ex, e, row0, x, 1, v);
+  MoeDownPairsDot<1, kEff>(qs, ex, e, row0, x, 1, v);
   if (threadIdx.x < kWave)
     *reinterpret_cast<float4*>(yslot + entry * kLatent + row0 +
                                4 * threadIdx.x) =
@@ -3258,7 +3264,7 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownKernel(
 
 /// MoeDownKernel over the entries grouped by expert: grid (768 / 128,
 /// rows * 10).
-template<int M = kMoeGroup>
+template<int M = kMoeGroup, int kEff = kExpertFf>
 __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownGroupKernel(
     const std::uint8_t* __restrict__ qs, const std::uint8_t* __restrict__ ex,
     const float* __restrict__ h, const std::int32_t* __restrict__ ids, int n,
@@ -3273,15 +3279,15 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownGroupKernel(
   for (int p = 0; p < M; ++p)
     x[p] = h + static_cast<std::size_t>(
                    __builtin_amdgcn_readfirstlane(entry[p < m ? p : 0])) *
-                   kExpertFf;
+                   kEff;
   const int row0 = blockIdx.x * kMoeDownRows;
   float v[M][4];
   // A group of one input runs the one-input code: the same values, and
   // faster than the dense loop of 3 and 4 inputs.
   if (m == 1)
-    MoeDownPairsDot<1>(qs, ex, ids[blockIdx.y], row0, x, 1, v);
+    MoeDownPairsDot<1, kEff>(qs, ex, ids[blockIdx.y], row0, x, 1, v);
   else
-    MoeDownPairsDot<M>(qs, ex, ids[blockIdx.y], row0, x, m, v);
+    MoeDownPairsDot<M, kEff>(qs, ex, ids[blockIdx.y], row0, x, m, v);
   if (threadIdx.x < kWave)
     for (int p = 0; p < m; ++p)
       *reinterpret_cast<float4*>(
@@ -3293,6 +3299,7 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownGroupKernel(
 /// with MoeDownPairsDot's chunk and wave split, so each output has the same
 /// arithmetic as the paired kernels' (whose skipped pairs add exact zeros).
 /// grid (768 / 32, 10, rows), kMoeDownWaves waves.
+template<int kEff = kExpertFf>
 __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownRawKernel(
     const void* const* __restrict__ table, const float* __restrict__ h,
     const std::int32_t* __restrict__ ids, float* __restrict__ yslot) {
@@ -3300,15 +3307,15 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownRawKernel(
   const int e = ids[t * kUsed + slot];
   const int row0 = blockIdx.x * kWave;
   const std::size_t entry = static_cast<std::size_t>(t) * kUsed + slot;
-  const float v = MoeRowDot<kLatent, kExpertFf, kMoeDownWaves, false, true>(
-      nullptr, nullptr, nullptr, e, row0, h + entry * kExpertFf, table);
+  const float v = MoeRowDot<kLatent, kEff, kMoeDownWaves, false, true>(
+      nullptr, nullptr, nullptr, e, row0, h + entry * kEff, table);
   if (threadIdx.x < kWave)
     yslot[entry * kLatent + row0 + threadIdx.x] = v;
 }
 
 /// MoeDownRawKernel over the entries grouped by expert: grid (768 / 32,
 /// rows * 10).
-template<int M = kMoeGroup>
+template<int M = kMoeGroup, int kEff = kExpertFf>
 __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownRawGroupKernel(
     const void* const* __restrict__ table, const float* __restrict__ h,
     const std::int32_t* __restrict__ ids, int n, float* __restrict__ yslot) {
@@ -3322,15 +3329,37 @@ __global__ __launch_bounds__(kMoeDownWaves* kWave) void MoeDownRawGroupKernel(
   for (int p = 0; p < M; ++p)
     x[p] = h + static_cast<std::size_t>(
                    __builtin_amdgcn_readfirstlane(entry[p < m ? p : 0])) *
-                   kExpertFf;
+                   kEff;
   const int row0 = blockIdx.x * kWave;
   float v[M];
-  MoeRowDotGroup<kLatent, kExpertFf, kMoeDownWaves, M, false, true>(
+  MoeRowDotGroup<kLatent, kEff, kMoeDownWaves, M, false, true>(
       nullptr, nullptr, nullptr, ids[blockIdx.y], row0, x, m, v, table);
   if (threadIdx.x < kWave)
     for (int p = 0; p < m; ++p)
       yslot[static_cast<std::size_t>(entry[p]) * kLatent + row0 + threadIdx.x] =
           v[p];
+}
+
+/// grid (rows), 256 threads: row t's combine without RmsNorm (for TP AllReduce
+/// before norm), sharing MoeCombineNormKernel's exact FMA order.
+__global__ __launch_bounds__(256) void MoeCombineOnlyKernel(
+    const float* __restrict__ yslot, const float* __restrict__ weights,
+    float* __restrict__ out) {
+  static_assert(kLatent % 256 == 0, "whole values per thread");
+  constexpr int kPer = kLatent / 256;
+  const int t = blockIdx.x;
+  const float* w = weights + t * kUsed;
+  float* o = out + static_cast<std::size_t>(t) * kLatent;
+#pragma unroll
+  for (int j = 0; j < kPer; ++j) {
+    const int m = threadIdx.x + 256 * j;
+    const float* y = yslot + static_cast<std::size_t>(t) * kUsed * kLatent + m;
+    float c = w[1] * y[kLatent];
+    c = __builtin_fmaf(w[0], y[0], c);
+    for (int i = 2; i < kUsed; ++i)
+      c = __builtin_fmaf(w[i], y[i * kLatent], c);
+    o[m] = c;
+  }
 }
 
 /// grid (rows), 256 threads: row t's combine (explicit FMAs, the order the
@@ -3622,6 +3651,25 @@ __global__ void RepackQ8Kernel(const std::uint8_t* __restrict__ raw,
     qs[row * ldq + col + i] = static_cast<std::int8_t>(src[2 + i]);
 }
 
+__global__ void RepackQ8ColSliceKernel(const std::uint8_t* __restrict__ raw,
+                                       std::int8_t* __restrict__ qs,
+                                       __half* __restrict__ d,
+                                       std::size_t blocks, int kb_full,
+                                       int blk_begin, int kb_local, int ldq) {
+  const std::size_t b =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= blocks)
+    return;
+  const std::size_t row = b / static_cast<std::size_t>(kb_local);
+  const std::size_t local_blk = b % static_cast<std::size_t>(kb_local);
+  const std::size_t src_b =
+      row * static_cast<std::size_t>(kb_full) + blk_begin + local_blk;
+  const std::uint8_t* src = raw + src_b * 34;
+  d[b] = __ushort_as_half(static_cast<unsigned short>(src[0] | (src[1] << 8)));
+  for (int i = 0; i < 32; ++i)
+    qs[row * ldq + local_blk * 32 + i] = static_cast<std::int8_t>(src[2 + i]);
+}
+
 /// PackQ8Tails: a wave a row, three of its scales a lane.
 __global__ __launch_bounds__(256) void PackQ8TailsKernel(
     std::int8_t* __restrict__ qs, const __half* __restrict__ d, int n, int ldq,
@@ -3699,6 +3747,31 @@ __global__ void RepackMxfp4Kernel(const std::uint8_t* __restrict__ raw,
     qs[o * 16 + i] = Mxfp4NoNegativeZero(src[1 + i]);
 }
 
+__global__ void RepackMxfp4RowSliceKernel(const std::uint8_t* __restrict__ raw,
+                                          std::uint8_t* __restrict__ qs,
+                                          std::uint8_t* __restrict__ e,
+                                          std::size_t blocks, int expert_offset,
+                                          int n_full, int row_begin,
+                                          int n_local, int kb) {
+  const std::size_t b =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= blocks)
+    return;
+  const std::size_t rows = b / kb, blk = b % kb;
+  const std::size_t local_e = rows / n_local, local_row = rows % n_local;
+  const std::size_t src_b =
+      (local_e * static_cast<std::size_t>(n_full) + row_begin + local_row) *
+          kb +
+      blk;
+  const std::size_t o = Mxfp4Index(
+      static_cast<std::size_t>(expert_offset) + local_e, local_row, blk,
+      n_local, kb);
+  const std::uint8_t* src = raw + src_b * 17;
+  e[o] = src[0];
+  for (int i = 0; i < 16; ++i)
+    qs[o * 16 + i] = Mxfp4NoNegativeZero(src[1 + i]);
+}
+
 /// GGUF order (expert, row, block) to Mxfp4PairIndex order.
 __global__ void RepackMxfp4PairsKernel(const std::uint8_t* __restrict__ raw,
                                        std::uint8_t* __restrict__ qs,
@@ -3714,6 +3787,27 @@ __global__ void RepackMxfp4PairsKernel(const std::uint8_t* __restrict__ raw,
   e[Mxfp4PairScale(ex, row, blk, n, kb)] = src[0];
   for (int j = 0; j < 16; ++j)
     qs[Mxfp4PairIndex(ex, row, blk, j, n, kb)] =
+        Mxfp4NoNegativeZero(src[1 + j]);
+}
+
+__global__ void RepackMxfp4PairsColSliceKernel(
+    const std::uint8_t* __restrict__ raw, std::uint8_t* __restrict__ qs,
+    std::uint8_t* __restrict__ e, std::size_t blocks, int expert_offset, int n,
+    int kb_full, int blk_begin, int kb_local) {
+  const std::size_t b =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= blocks)
+    return;
+  const std::size_t row = b % n, local_blk = b / n % kb_local,
+                    local_e = b / n / kb_local;
+  const std::size_t src_b =
+      (local_e * n + row) * static_cast<std::size_t>(kb_full) + blk_begin +
+      local_blk;
+  const std::size_t dst_e = static_cast<std::size_t>(expert_offset) + local_e;
+  const std::uint8_t* src = raw + src_b * 17;
+  e[Mxfp4PairScale(dst_e, row, local_blk, n, kb_local)] = src[0];
+  for (int j = 0; j < 16; ++j)
+    qs[Mxfp4PairIndex(dst_e, row, local_blk, j, n, kb_local)] =
         Mxfp4NoNegativeZero(src[1 + j]);
 }
 
@@ -3976,26 +4070,44 @@ void LayerNorm(hipStream_t s, const float* x, int ldx, const float* w,
 }
 
 void GdpConv(hipStream_t s, const float* x, int ldx, float* hist,
-             const float* w, float* out, int channels, int rows) {
+             const float* w, float* out, int channels, int rows,
+             int gdp_heads) {
   if (rows <= 0)
     return;
-  {
+  if (gdp_heads != 24 && gdp_heads != 12)
+    throw std::invalid_argument("nemochonk: unsupported GDP head count");
+  const int expected_channels =
+      ((1 + kGdpSteps) * kGdpKey + kGdpSteps * kGdpValue) * gdp_heads;
+  if (channels != expected_channels)
+    throw std::invalid_argument("nemochonk: GDP conv channel count mismatch");
+  const auto run = [&]<int kH>() {
     const unsigned chunks = Blocks(rows, kConvRows);
-    GdpConvKernel<<<dim3(Blocks(channels, kConvGroup * kConvWaves), chunks),
-                    kWave * kConvWaves, 0, s>>>(x, ldx, hist, w, out, channels,
-                                                rows);
+    GdpConvKernel<kH>
+        <<<dim3(Blocks(channels, kConvGroup * kConvWaves), chunks),
+           kWave * kConvWaves, 0, s>>>(x, ldx, hist, w, out, channels, rows);
     if (chunks > 1)
       GdpConvHistKernel<<<Blocks(channels, 256), 256, 0, s>>>(x, ldx, hist,
                                                               channels, rows);
-  }
+  };
+  if (gdp_heads == 24)
+    run.template operator()<24>();
+  else
+    run.template operator()<12>();
 }
 
 void GdpPrep(hipStream_t s, const float* proj, int ld_proj, int alpha_off,
              int beta_off, const float* a, const float* dt_bias, float* beta,
-             float* g, int rows) {
-  if (rows > 0)
-    GdpPrepKernel<<<rows, 32, 0, s>>>(proj, ld_proj, alpha_off, beta_off, a,
-                                      dt_bias, beta, g);
+             float* g, int rows, int gdp_heads) {
+  if (rows <= 0)
+    return;
+  if (gdp_heads == 24)
+    GdpPrepKernel<24><<<rows, 32, 0, s>>>(proj, ld_proj, alpha_off, beta_off, a,
+                                          dt_bias, beta, g);
+  else if (gdp_heads == 12)
+    GdpPrepKernel<12><<<rows, 32, 0, s>>>(proj, ld_proj, alpha_off, beta_off, a,
+                                          dt_bias, beta, g);
+  else
+    throw std::invalid_argument("nemochonk: unsupported GDP head count");
 }
 
 void GdpConvCapture(hipStream_t s, const float* x, int ldx, const float* hist,
@@ -4008,29 +4120,39 @@ void GdpConvCapture(hipStream_t s, const float* x, int ldx, const float* hist,
 
 void GdpRecur(hipStream_t s, float* state, const float* conv_out,
               const float* beta, const float* g, float* out, int rows, int ldo,
-              const RowCaptures* cap) {
+              const RowCaptures* cap, int gdp_heads) {
   if (rows <= 0)
     return;
-  const dim3 grid(kGdpHeads, kGdpValue / kRecurRowsPerBlock);
-  // Captures split the rows into runs; each run carries the state on in
-  // memory, which changes no value, and a capture copies it.
-  constexpr std::size_t kStateBytes =
-      sizeof(float) * kGdpHeads * kGdpValue * kGdpKey;
-  const int n = cap != nullptr ? cap->n : 0;
-  int r0 = 0;
-  for (int c = 0; c <= n; ++c) {
-    const int r1 = c < n ? cap->rows[c] + 1 : rows;
-    if (r1 > r0) {
-      const std::size_t t = static_cast<std::size_t>(r0);
-      GdpRecurKernel<<<grid, kRecurThreads, 0, s>>>(
-          state, conv_out + t * kGdpChannels, beta + t * kGdpSteps * kGdpHeads,
-          g + t * kGdpHeads, out + t * ldo, ldo, r1 - r0);
-      r0 = r1;
+  const auto run = [&]<int kH>() {
+    constexpr int kCh =
+        (1 + kGdpSteps) * kH * kGdpKey + kGdpSteps * kH * kGdpValue;
+    const dim3 grid(kH, kGdpValue / kRecurRowsPerBlock);
+    // Captures split the rows into runs; each run carries the state on in
+    // memory, which changes no value, and a capture copies it.
+    constexpr std::size_t kStateBytes =
+        sizeof(float) * kH * kGdpValue * kGdpKey;
+    const int n = cap != nullptr ? cap->n : 0;
+    int r0 = 0;
+    for (int c = 0; c <= n; ++c) {
+      const int r1 = c < n ? cap->rows[c] + 1 : rows;
+      if (r1 > r0) {
+        const std::size_t t = static_cast<std::size_t>(r0);
+        GdpRecurKernel<kH><<<grid, kRecurThreads, 0, s>>>(
+            state, conv_out + t * kCh, beta + t * kGdpSteps * kH, g + t * kH,
+            out + t * ldo, ldo, r1 - r0);
+        r0 = r1;
+      }
+      if (c < n)
+        (void)hipMemcpyAsync(cap->dst[c], state, kStateBytes,
+                             hipMemcpyDeviceToDevice, s);
     }
-    if (c < n)
-      (void)hipMemcpyAsync(cap->dst[c], state, kStateBytes,
-                           hipMemcpyDeviceToDevice, s);
-  }
+  };
+  if (gdp_heads == 24)
+    run.template operator()<24>();
+  else if (gdp_heads == 12)
+    run.template operator()<12>();
+  else
+    throw std::invalid_argument("nemochonk: unsupported GDP head count");
 }
 
 bool GdpDecodeFused(hipStream_t s, const float* proj, int ld_proj, float* hist,
@@ -4039,16 +4161,28 @@ bool GdpDecodeFused(hipStream_t s, const float* proj, int ld_proj, float* hist,
                     const float* dt_bias, float* beta, float* g, float* state,
                     float* out, int ldo, const float* gate, int ld_gate,
                     const float* norm, float eps, unsigned* sync,
-                    const GdpReplay& replay, float* delta) {
+                    const GdpReplay& replay, float* delta, int gdp_heads) {
   if (rows <= 0 || rows > kConvRows || sync == nullptr)
     return false;
+  if (gdp_heads != 24 && gdp_heads != 12)
+    throw std::invalid_argument("nemochonk: unsupported GDP head count");
+  const int expected_channels =
+      ((1 + kGdpSteps) * kGdpKey + kGdpSteps * kGdpValue) * gdp_heads;
+  if (channels != expected_channels)
+    throw std::invalid_argument("nemochonk: GDP fused channel count mismatch");
   const int nconv = static_cast<int>(Blocks(channels, kConvGroup));
-  const unsigned blocks =
-      static_cast<unsigned>(nconv + rows + kGdpHeads * kRecurBlocksPerHead);
-  GdpDecodeFusedKernel<<<blocks, kWave, 0, s>>>(
-      proj, ld_proj, hist, w, conv, channels, rows, tree_mode, alpha_off,
-      beta_off, a, dt_bias, beta, g, state, out, ldo, gate, ld_gate, norm, eps,
-      sync, replay, delta);
+  const auto run = [&]<int kH>() {
+    const unsigned blocks =
+        static_cast<unsigned>(nconv + rows + kH * kRecurBlocksPerHead);
+    GdpDecodeFusedKernel<kH><<<blocks, kWave, 0, s>>>(
+        proj, ld_proj, hist, w, conv, channels, rows, tree_mode, alpha_off,
+        beta_off, a, dt_bias, beta, g, state, out, ldo, gate, ld_gate, norm,
+        eps, sync, replay, delta);
+  };
+  if (gdp_heads == 24)
+    run.template operator()<24>();
+  else
+    run.template operator()<12>();
   return true;
 }
 
@@ -4058,10 +4192,14 @@ std::size_t GdpDecodeSyncBytes() {
 
 void GdpGateNorm(hipStream_t s, float* o, const float* gate, int ld_gate,
                  const float* norm, int rows, float eps, int ldo,
-                 _Float16* out16) {
-  if (rows > 0)
-    GdpGateNormKernel<<<dim3(kGdpHeads, rows), 32, 0, s>>>(
-        o, ldo, gate, ld_gate, norm, eps, out16);
+                 _Float16* out16, int gdp_heads) {
+  if (rows <= 0)
+    return;
+  if (gdp_heads != 24 && gdp_heads != 12)
+    throw std::invalid_argument("nemochonk: unsupported GDP head count");
+  GdpGateNormKernel<<<dim3(static_cast<unsigned>(gdp_heads),
+                           static_cast<unsigned>(rows)),
+                      32, 0, s>>>(o, ldo, gate, ld_gate, norm, eps, out16);
 }
 
 void StoreF16Rows(hipStream_t s, const float* x, int ldx, __half* cache,
@@ -4256,18 +4394,23 @@ bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
 void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
                const __half* v_cache, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
-               float* out, int ldo, float* scratch, int tree_mode) {
+               float* out, int ldo, float* scratch, int tree_mode,
+               int n_heads) {
   if (rows <= 0)
     return;
+  if (n_heads <= 0 || n_heads > 16)
+    throw std::invalid_argument("nemochonk: unsupported MQA head count");
   // One kernel at every decode position: a row's bits must not depend on the
   // rows it runs with, so nothing here may choose by pos0 + rows.
   if (AttentionSplitCombine(s, q, ldq, k_cache, v_cache, pos0, rows, sel, count,
-                            sel_ld, out, ldo, scratch, tree_mode))
+                            sel_ld, out, ldo, scratch, tree_mode, n_heads))
     return;
   if (tree_mode != 0)
     throw std::logic_error("nemochonk: tree rows outside the split attention");
-  AttentionKernel<<<dim3(kHeads, rows), 256, 0, s>>>(
-      q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+  AttentionKernel<<<dim3(static_cast<unsigned>(n_heads),
+                         static_cast<unsigned>(rows)),
+                    256, 0, s>>>(q, ldq, k_cache, v_cache, pos0, sel, count,
+                                 sel_ld, out, ldo);
 }
 
 void RouterSelect(hipStream_t s, const float* logits, const float* bias,
@@ -4285,96 +4428,131 @@ void RouterSelect(hipStream_t s, const float* logits, const float* bias,
 
 void MoeUp(hipStream_t s, const Mxfp4Experts& up, const float* latent,
            const std::int32_t* ids, float* h, int rows) {
-  const auto grp = [&]<int M>() {
-    if (up.table != nullptr)
-      MoeUpGroupKernel<M, false, true><<<dim3(kExpertFf / kWave, kUsed * rows),
-                                         kMoeUpGroupWaves * kWave, 0, s>>>(
-          nullptr, nullptr, nullptr, latent, ids, kUsed * rows, h, up.table);
-    else if (up.e2 != nullptr)
-      MoeUpGroupKernel<M, true>
-          <<<dim3(kExpertFf / kWave, kUsed * rows), kMoeUpGroupWaves * kWave, 0,
-             s>>>(up.qs, up.e, up.e2, latent, ids, kUsed * rows, h, nullptr);
-    else
-      MoeUpGroupKernel<M, false>
-          <<<dim3(kExpertFf / kWave, kUsed * rows), kMoeUpGroupWaves * kWave, 0,
-             s>>>(up.qs, up.e, nullptr, latent, ids, kUsed * rows, h, nullptr);
-  };
-  switch (rows) {
-    case 0:
-      break;
-    case 1:
+  if (rows <= 0)
+    return;
+  const auto run = [&]<int kEff>() {
+    const auto grp = [&]<int M>() {
       if (up.table != nullptr)
-        MoeUpKernel<false, true>
-            <<<dim3(kExpertFf / kWave, kUsed, rows), kMoeUpWaves * kWave, 0,
-               s>>>(nullptr, nullptr, nullptr, latent, ids, h, up.table);
+        MoeUpGroupKernel<M, false, true, kEff>
+            <<<dim3(kEff / kWave, kUsed * rows), kMoeUpGroupWaves * kWave, 0,
+               s>>>(nullptr, nullptr, nullptr, latent, ids, kUsed * rows, h,
+                    up.table);
       else if (up.e2 != nullptr)
-        MoeUpKernel<true>
-            <<<dim3(kExpertFf / kWave, kUsed, rows), kMoeUpWaves * kWave, 0,
-               s>>>(up.qs, up.e, up.e2, latent, ids, h, nullptr);
+        MoeUpGroupKernel<M, true, false, kEff>
+            <<<dim3(kEff / kWave, kUsed * rows), kMoeUpGroupWaves * kWave, 0,
+               s>>>(up.qs, up.e, up.e2, latent, ids, kUsed * rows, h, nullptr);
       else
-        MoeUpKernel<false>
-            <<<dim3(kExpertFf / kWave, kUsed, rows), kMoeUpWaves * kWave, 0,
-               s>>>(up.qs, up.e, nullptr, latent, ids, h, nullptr);
-      break;
-    case 2:
-      grp.template operator()<2>();
-      break;
-    case 3:
-      grp.template operator()<3>();
-      break;
-    case 4:
-      grp.template operator()<4>();
-      break;
-    default:
-      grp.template operator()<kMoeGroup>();
-      break;
-  }
+        MoeUpGroupKernel<M, false, false, kEff>
+            <<<dim3(kEff / kWave, kUsed * rows), kMoeUpGroupWaves * kWave, 0,
+               s>>>(up.qs, up.e, nullptr, latent, ids, kUsed * rows, h,
+                    nullptr);
+    };
+    switch (rows) {
+      case 1:
+        if (up.table != nullptr)
+          MoeUpKernel<false, true, kEff>
+              <<<dim3(kEff / kWave, kUsed, rows), kMoeUpWaves * kWave, 0, s>>>(
+                  nullptr, nullptr, nullptr, latent, ids, h, up.table);
+        else if (up.e2 != nullptr)
+          MoeUpKernel<true, false, kEff>
+              <<<dim3(kEff / kWave, kUsed, rows), kMoeUpWaves * kWave, 0, s>>>(
+                  up.qs, up.e, up.e2, latent, ids, h, nullptr);
+        else
+          MoeUpKernel<false, false, kEff>
+              <<<dim3(kEff / kWave, kUsed, rows), kMoeUpWaves * kWave, 0, s>>>(
+                  up.qs, up.e, nullptr, latent, ids, h, nullptr);
+        break;
+      case 2:
+        grp.template operator()<2>();
+        break;
+      case 3:
+        grp.template operator()<3>();
+        break;
+      case 4:
+        grp.template operator()<4>();
+        break;
+      default:
+        grp.template operator()<kMoeGroup>();
+        break;
+    }
+  };
+  if (up.n == 4096)
+    run.template operator()<4096>();
+  else if (up.n == 2048)
+    run.template operator()<2048>();
+  else
+    throw std::invalid_argument("nemochonk: unsupported MoE up width");
 }
+
+namespace {
+void LaunchMoeDownSlots(hipStream_t s, const Mxfp4Experts& down, const float* h,
+                        const std::int32_t* ids, float* yslot, int rows) {
+  const bool raw = down.table != nullptr;
+  if (!raw && !down.pairs)
+    throw std::logic_error("nemochonk: decode down experts must be paired");
+  const auto run = [&]<int kEff>() {
+    const auto grp = [&]<int M>() {
+      if (raw)
+        MoeDownRawGroupKernel<M, kEff>
+            <<<dim3(kLatent / kWave, kUsed * rows), kMoeDownWaves * kWave, 0,
+               s>>>(down.table, h, ids, kUsed * rows, yslot);
+      else
+        MoeDownGroupKernel<M, kEff>
+            <<<dim3(kLatent / kMoeDownRows, kUsed * rows),
+               kMoeDownWaves * kWave, 0, s>>>(down.qs, down.e, h, ids,
+                                              kUsed * rows, yslot);
+    };
+    switch (rows) {
+      case 1:
+        if (raw)
+          MoeDownRawKernel<kEff>
+              <<<dim3(kLatent / kWave, kUsed, rows), kMoeDownWaves * kWave, 0,
+                 s>>>(down.table, h, ids, yslot);
+        else
+          MoeDownKernel<kEff>
+              <<<dim3(kLatent / kMoeDownRows, kUsed, rows),
+                 kMoeDownWaves * kWave, 0, s>>>(down.qs, down.e, h, ids, yslot);
+        break;
+      case 2:
+        grp.template operator()<2>();
+        break;
+      case 3:
+        grp.template operator()<3>();
+        break;
+      case 4:
+        grp.template operator()<4>();
+        break;
+      default:
+        grp.template operator()<kMoeGroup>();
+        break;
+    }
+  };
+  if (down.k == 4096)
+    run.template operator()<4096>();
+  else if (down.k == 2048)
+    run.template operator()<2048>();
+  else
+    throw std::invalid_argument("nemochonk: unsupported MoE down width");
+}
+}  // namespace
 
 void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
              const std::int32_t* ids, const float* weights, float* yslot,
              const float* norm_w, float* latn, int ldo, float eps, int rows) {
   if (rows <= 0)
     return;
-  const bool raw = down.table != nullptr;
-  if (!raw && !down.pairs)
-    throw std::logic_error("nemochonk: decode down experts must be paired");
-  const auto grp = [&]<int M>() {
-    if (raw)
-      MoeDownRawGroupKernel<M>
-          <<<dim3(kLatent / kWave, kUsed * rows), kMoeDownWaves * kWave, 0,
-             s>>>(down.table, h, ids, kUsed * rows, yslot);
-    else
-      MoeDownGroupKernel<M>
-          <<<dim3(kLatent / kMoeDownRows, kUsed * rows), kMoeDownWaves * kWave,
-             0, s>>>(down.qs, down.e, h, ids, kUsed * rows, yslot);
-  };
-  switch (rows) {
-    case 1:
-      if (raw)
-        MoeDownRawKernel<<<dim3(kLatent / kWave, kUsed, rows),
-                           kMoeDownWaves * kWave, 0, s>>>(down.table, h, ids,
-                                                          yslot);
-      else
-        MoeDownKernel<<<dim3(kLatent / kMoeDownRows, kUsed, rows),
-                        kMoeDownWaves * kWave, 0, s>>>(down.qs, down.e, h, ids,
-                                                       yslot);
-      break;
-    case 2:
-      grp.template operator()<2>();
-      break;
-    case 3:
-      grp.template operator()<3>();
-      break;
-    case 4:
-      grp.template operator()<4>();
-      break;
-    default:
-      grp.template operator()<kMoeGroup>();
-      break;
-  }
+  LaunchMoeDownSlots(s, down, h, ids, yslot, rows);
   MoeCombineNormKernel<<<rows, 256, 0, s>>>(yslot, weights, norm_w, latn, ldo,
                                             eps);
+}
+
+void MoeDownCombine(hipStream_t s, const Mxfp4Experts& down, const float* h,
+                    const std::int32_t* ids, const float* weights, float* yslot,
+                    float* out, int rows) {
+  if (rows <= 0)
+    return;
+  LaunchMoeDownSlots(s, down, h, ids, yslot, rows);
+  MoeCombineOnlyKernel<<<rows, 256, 0, s>>>(yslot, weights, out);
 }
 
 void ArgmaxRows(hipStream_t s, const float* x, int ld, int n, int rows,
@@ -4398,6 +4576,21 @@ void RepackQ8(hipStream_t s, const void* raw, std::int8_t* qs, __half* d,
   if (blocks > 0)
     RepackQ8Kernel<<<Blocks(blocks, 256), 256, 0, s>>>(
         static_cast<const std::uint8_t*>(raw), qs, d, blocks, k, ldq);
+}
+
+void RepackQ8ColSlice(hipStream_t s, const void* raw, std::int8_t* qs,
+                      __half* d, int n, int k_full, int col_begin, int k_local,
+                      int ldq) {
+  if (n < 0 || ldq < k_local || k_full % 32 != 0 || col_begin % 32 != 0 ||
+      k_local % 32 != 0 || col_begin < 0 || k_local < 0 ||
+      col_begin + k_local > k_full)
+    throw std::invalid_argument("nemochonk: invalid Q8 column slice");
+  const std::size_t blocks =
+      static_cast<std::size_t>(n) * static_cast<std::size_t>(k_local / 32);
+  if (blocks > 0)
+    RepackQ8ColSliceKernel<<<Blocks(blocks, 256), 256, 0, s>>>(
+        static_cast<const std::uint8_t*>(raw), qs, d, blocks, k_full / 32,
+        col_begin / 32, k_local / 32, ldq);
 }
 
 bool PackQ8Tails(hipStream_t s, const Q8Matrix& w) {
@@ -4427,6 +4620,21 @@ void RepackMxfp4(hipStream_t s, const void* raw, std::uint8_t* qs,
         static_cast<const std::uint8_t*>(raw), qs, e, blocks, n, k / 32);
 }
 
+void RepackMxfp4RowSlice(hipStream_t s, const void* raw, std::uint8_t* qs,
+                         std::uint8_t* e, int experts, int expert_offset,
+                         int n_full, int row_begin, int n_local, int k) {
+  if (experts < 0 || expert_offset < 0 || k <= 0 || k % 128 != 0 ||
+      row_begin < 0 || n_local < 0 || row_begin + n_local > n_full)
+    throw std::invalid_argument("nemochonk: invalid MXFP4 row slice");
+  const std::size_t blocks = static_cast<std::size_t>(experts) *
+                             static_cast<std::size_t>(n_local) *
+                             static_cast<std::size_t>(k / 32);
+  if (blocks > 0)
+    RepackMxfp4RowSliceKernel<<<Blocks(blocks, 256), 256, 0, s>>>(
+        static_cast<const std::uint8_t*>(raw), qs, e, blocks, expert_offset,
+        n_full, row_begin, n_local, k / 32);
+}
+
 void RepackMxfp4Pairs(hipStream_t s, const void* raw, std::uint8_t* qs,
                       std::uint8_t* e, std::size_t blocks, int n, int k) {
   if (k % 128 != 0 || n % 128 != 0)
@@ -4434,6 +4642,22 @@ void RepackMxfp4Pairs(hipStream_t s, const void* raw, std::uint8_t* qs,
   if (blocks > 0)
     RepackMxfp4PairsKernel<<<Blocks(blocks, 256), 256, 0, s>>>(
         static_cast<const std::uint8_t*>(raw), qs, e, blocks, n, k / 32);
+}
+
+void RepackMxfp4PairsColSlice(hipStream_t s, const void* raw, std::uint8_t* qs,
+                              std::uint8_t* e, int experts, int expert_offset,
+                              int n, int k_full, int col_begin, int k_local) {
+  if (experts < 0 || expert_offset < 0 || n <= 0 || k_full % 128 != 0 ||
+      col_begin % 128 != 0 || k_local % 128 != 0 || n % 128 != 0 ||
+      col_begin < 0 || k_local < 0 || col_begin + k_local > k_full)
+    throw std::invalid_argument("nemochonk: invalid paired MXFP4 column slice");
+  const std::size_t blocks = static_cast<std::size_t>(experts) *
+                             static_cast<std::size_t>(n) *
+                             static_cast<std::size_t>(k_local / 32);
+  if (blocks > 0)
+    RepackMxfp4PairsColSliceKernel<<<Blocks(blocks, 256), 256, 0, s>>>(
+        static_cast<const std::uint8_t*>(raw), qs, e, blocks, expert_offset, n,
+        k_full / 32, col_begin / 32, k_local / 32);
 }
 
 namespace {
@@ -4497,6 +4721,90 @@ __global__ __launch_bounds__(256) void PackMxfp4E2Kernel(
   out[idx] = make_uint2(x, y);
 }
 
+__device__ __forceinline__ std::uint16_t FloatToBf16Rne(float x) {
+  const std::uint32_t u = __float_as_uint(x);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+    return static_cast<std::uint16_t>((u >> 16) | 0x0040u);
+  const std::uint32_t lsb = (u >> 16) & 1u;
+  return static_cast<std::uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
+__device__ __forceinline__ float Bf16ToFloat(std::uint16_t h) {
+  return __uint_as_float(static_cast<std::uint32_t>(h) << 16);
+}
+
+__global__ __launch_bounds__(256) void StagePartialBf16Kernel(
+    const float* __restrict__ partial, std::uint16_t* __restrict__ send,
+    int rows, int cols, int ld, std::uint32_t* arrivals, std::uint64_t* ready,
+    const std::uint64_t* arrived, std::uint64_t value,
+    std::uint64_t failed_value) {
+  __shared__ bool failed;
+  if (threadIdx.x == 0) {
+    failed = __hip_atomic_load(arrived, __ATOMIC_ACQUIRE,
+                               __HIP_MEMORY_SCOPE_SYSTEM) == failed_value;
+  }
+  __syncthreads();
+  if (failed)
+    return;
+  const std::size_t vecs_per_row = static_cast<std::size_t>(cols) / 4;
+  const std::size_t total_vecs = static_cast<std::size_t>(rows) * vecs_per_row;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (std::size_t idx = first; idx < total_vecs; idx += stride) {
+    const std::size_t r = idx / vecs_per_row;
+    const std::size_t c4 = idx - r * vecs_per_row;
+    const float4 v = reinterpret_cast<const float4*>(
+        partial + r * static_cast<std::size_t>(ld))[c4];
+    const std::uint32_t w0 =
+        static_cast<std::uint32_t>(FloatToBf16Rne(v.x)) |
+        (static_cast<std::uint32_t>(FloatToBf16Rne(v.y)) << 16);
+    const std::uint32_t w1 =
+        static_cast<std::uint32_t>(FloatToBf16Rne(v.z)) |
+        (static_cast<std::uint32_t>(FloatToBf16Rne(v.w)) << 16);
+    reinterpret_cast<uint2*>(send)[idx] = make_uint2(w0, w1);
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0 && __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                                                 __HIP_MEMORY_SCOPE_SYSTEM) +
+                                  1 ==
+                              gridDim.x) {
+    __hip_atomic_store(arrivals, 0u, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ __launch_bounds__(256) void AddPeerPartialBf16Kernel(
+    const std::uint16_t* __restrict__ peer, float* __restrict__ data, int rows,
+    int cols, int ld) {
+  const std::size_t vecs_per_row = static_cast<std::size_t>(cols) / 4;
+  const std::size_t total_vecs = static_cast<std::size_t>(rows) * vecs_per_row;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (std::size_t idx = first; idx < total_vecs; idx += stride) {
+    const std::size_t r = idx / vecs_per_row;
+    const std::size_t c4 = idx - r * vecs_per_row;
+    const uint2 p = reinterpret_cast<const uint2*>(peer)[idx];
+    float4* const dst =
+        reinterpret_cast<float4*>(data + r * static_cast<std::size_t>(ld)) + c4;
+    const float4 cur = *dst;
+    float4 out;
+    out.x = Bf16ToFloat(FloatToBf16Rne(cur.x)) +
+            Bf16ToFloat(static_cast<std::uint16_t>(p.x & 0xFFFFu));
+    out.y = Bf16ToFloat(FloatToBf16Rne(cur.y)) +
+            Bf16ToFloat(static_cast<std::uint16_t>(p.x >> 16));
+    out.z = Bf16ToFloat(FloatToBf16Rne(cur.z)) +
+            Bf16ToFloat(static_cast<std::uint16_t>(p.y & 0xFFFFu));
+    out.w = Bf16ToFloat(FloatToBf16Rne(cur.w)) +
+            Bf16ToFloat(static_cast<std::uint16_t>(p.y >> 16));
+    *dst = out;
+  }
+}
+
 }  // namespace
 
 bool TryPackMxfp4E2(hipStream_t s, Mxfp4Experts& w, int experts) {
@@ -4536,6 +4844,43 @@ void ToBf16(hipStream_t s, const float* x, std::uint16_t* y, std::size_t n,
             int* inexact) {
   if (n > 0)
     ToBf16Kernel<<<Blocks(n, 256), 256, 0, s>>>(x, y, n, inexact);
+}
+
+void StagePartialBf16(hipStream_t s, const float* partial, std::uint16_t* send,
+                      int rows, int cols, int ld, std::uint32_t* arrivals,
+                      std::uint64_t* ready, const std::uint64_t* arrived,
+                      std::uint64_t value, std::uint64_t failed_value) {
+  if (rows < 0 || cols < 0 || (cols % 4) != 0 || ld < cols || (ld % 4) != 0)
+    throw std::invalid_argument("nemochonk: invalid BF16 stage dimensions");
+  if (rows > 0 && cols > 0 &&
+      (partial == nullptr || send == nullptr ||
+       (reinterpret_cast<std::uintptr_t>(partial) & 15u) != 0 ||
+       (reinterpret_cast<std::uintptr_t>(send) & 7u) != 0))
+    throw std::invalid_argument("nemochonk: unaligned BF16 stage buffer");
+  const std::size_t total_vecs =
+      static_cast<std::size_t>(rows) * (static_cast<std::size_t>(cols) / 4);
+  const auto blocks = static_cast<unsigned>(std::max<std::size_t>(
+      1, std::min<std::size_t>(1024, (total_vecs + 255) / 256)));
+  StagePartialBf16Kernel<<<blocks, 256, 0, s>>>(
+      partial, send, rows, cols, ld, arrivals, ready, arrived, value,
+      failed_value);
+}
+
+void AddPeerPartialBf16(hipStream_t s, const std::uint16_t* peer, float* data,
+                        int rows, int cols, int ld) {
+  if (rows < 0 || cols < 0 || (cols % 4) != 0 || ld < cols || (ld % 4) != 0)
+    throw std::invalid_argument("nemochonk: invalid BF16 add dimensions");
+  const std::size_t total_vecs =
+      static_cast<std::size_t>(rows) * (static_cast<std::size_t>(cols) / 4);
+  if (total_vecs == 0)
+    return;
+  if (peer == nullptr || data == nullptr ||
+      (reinterpret_cast<std::uintptr_t>(data) & 15u) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(peer) & 7u) != 0)
+    throw std::invalid_argument("nemochonk: unaligned BF16 add buffer");
+  const auto blocks = static_cast<unsigned>(
+      std::min<std::size_t>(1024, (total_vecs + 255) / 256));
+  AddPeerPartialBf16Kernel<<<blocks, 256, 0, s>>>(peer, data, rows, cols, ld);
 }
 
 }  // namespace gufo::models::nemochonk::hipk

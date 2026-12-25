@@ -89,8 +89,9 @@ static_assert(sizeof(StateMeta) == kMetaBytes);
 
 class StateLayout {
 public:
-  StateLayout(const Config& config, bool mtp);
+  StateLayout(const Config& config, bool mtp, std::uint32_t tp_world_size = 1);
   [[nodiscard]] bool mtp() const { return mtp_; }
+  [[nodiscard]] std::uint32_t tp_world_size() const { return tp_world_size_; }
 
   [[nodiscard]] std::span<const StateComponent> components() const {
     return components_;
@@ -116,6 +117,7 @@ public:
 private:
   std::vector<StateComponent> components_;
   std::uint32_t mqa_blocks_{0}, gdp_blocks_{0};
+  std::uint32_t tp_world_size_{1};
   bool mtp_{false};
 };
 

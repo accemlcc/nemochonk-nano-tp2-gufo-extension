@@ -12,6 +12,7 @@
 #include <functional>
 #include <gufo/ext/experimental/host_allocations.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
+#include <gufo/ext/experimental/tp_communicator.hpp>
 #include <gufo/ext/state.hpp>
 #include <limits>
 #include <memory>
@@ -27,6 +28,7 @@
 #include "hip/nemochonk_sparse_gemv.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_pass_plan.hpp"
+#include "nemochonk_tp.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -178,6 +180,8 @@ public:
       const {
     return mtp_regions_;
   }
+  [[nodiscard]] std::size_t gdp_state_bytes() const { return gdp_state_bytes_; }
+  [[nodiscard]] std::size_t gdp_conv_bytes() const { return gdp_conv_bytes_; }
 
 private:
   friend class Engine;
@@ -221,12 +225,18 @@ private:
     hipk::GdpReplay replay;  // the first GDP block's (n == 0: none pending)
     hipStream_t stream{};
     std::shared_ptr<LogOwners> owners;
+    std::size_t log_stride{0};
+    int gdp_heads{static_cast<int>(Config::kGdpHeads)};
   };
   mutable PendingRollback pending_;
   /// Applies the pending rows to the session's GDP buffers (on their
   /// stream; with `wait`, also waits for it).
   void SettleRollback(bool wait) const;
   std::size_t bytes_{0};
+  std::size_t gdp_state_bytes_{std::size_t{Config::kGdpHeads} *
+                               Config::kGdpValue * Config::kGdpKey * 4};
+  std::size_t gdp_conv_bytes_{std::size_t{Config::kGdpConv - 1} *
+                              Config::kGdpChannels * 4};
   std::size_t pos_{0};
   float* logits_{};
   bool logits_screened_{false};
@@ -307,9 +317,26 @@ public:
       const std::string& model, std::size_t max_context, std::string* error,
       const std::string& mtp_model = {},
       std::shared_ptr<const core::GgufReader> reader = {},
-      ExpertStreaming streaming = {});
+      ExpertStreaming streaming = {},
+      std::shared_ptr<distributed::TpCommunicator> tp_communicator = {});
 
   [[nodiscard]] const Config& config() const { return config_; }
+  [[nodiscard]] const TpLayout& tp_layout() const { return tp_; }
+  [[nodiscard]] std::uint32_t tp_rank() const { return tp_.rank; }
+  [[nodiscard]] std::uint32_t tp_world_size() const { return tp_.world_size; }
+  [[nodiscard]] const std::shared_ptr<distributed::TpCommunicator>&
+  tp_communicator() const {
+    return tp_comm_;
+  }
+  /// Synchronizes stream_ and verifies any queued TP collectives succeeded.
+  void Synchronize(const char* what) const;
+  /// Drains stream_, side_, and idx_side_ (best-effort, no throw) before
+  /// unmapping transient scratch or freeing session buffers on error/cancel.
+  void DrainStreams() const noexcept;
+  /// Runs exactly `tokens.size()` rows in a single prefill pass (no internal
+  /// splitting), used by TP=2 planned prefills so both ranks match shapes.
+  void PrefillFixed(Session& s, std::span<const std::int32_t> tokens,
+                    bool logits);
   [[nodiscard]] std::size_t max_context() const { return max_context_; }
   [[nodiscard]] std::size_t weight_bytes() const { return weight_bytes_; }
   [[nodiscard]] hipStream_t stream() const { return stream_; }
@@ -593,7 +620,8 @@ private:
   /// Attention mixer of an MQA block on `xa` into sc.upd. Runs held experts
   /// (Scratch::experts_held, with `add_later`) once the keys are selected.
   void MqaMixer(const DeviceBlock& b, Session::Mqa& kv, Scratch& sc, int rows,
-                std::size_t pos0, const float* xa, bool add_later = false);
+                std::size_t pos0, const float* xa, bool add_later = false,
+                bool defer_reduce = false);
   /// Queues the block's routed experts, from the router to the normed latent
   /// (sc.latn), on side_ (joined by lat_ev_), beside the block's mixer and
   /// shared expert; false, queueing nothing, when not supported. With
@@ -639,8 +667,30 @@ private:
   /// times.
   void ApplyInputRows(const Session& s, float* dst, int copies,
                       std::size_t pos0, int rows);
+  struct Bf16ReduceOp {
+    distributed::TpCommunicator::QueuedPartial q{};
+    float* data{nullptr};
+    int rows{0};
+    int width{0};
+    int ld{0};
+  };
+  void AllReduce(float* data, int rows, int ld, int cols = 0);
+  [[nodiscard]] bool CanStartAllReduceBf16(int rows, int ld,
+                                           int cols = 0) const;
+  Bf16ReduceOp StartAllReduceBf16(float* data, int rows, int ld, int cols = 0);
+  void FinishAllReduceBf16(const Bf16ReduceOp& op);
+  void CheckTpStatus(const char* what) const;
+  [[nodiscard]] hipk::GdpRowLog RowLog(int ordinal, int side,
+                                       int row0 = 0) const;
+  [[nodiscard]] hipk::GdpReplay ReplayOf(hipk::GdpReplay replay,
+                                         int ordinal) const;
 
   Config config_;
+  TpLayout tp_{};
+  std::shared_ptr<distributed::TpCommunicator> tp_comm_;
+  bool wide_allowed_{true};
+  std::size_t log_floats_{0};
+  std::size_t log_stride_{0};
   std::size_t max_context_{0};
   std::shared_ptr<const core::GgufReader> reader_;
   std::vector<DeviceBlock> blocks_;
