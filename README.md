@@ -1,9 +1,8 @@
 # nemochonk-nano-tp2-gufo-extension
 
-NemoChonk Nano 95B-A7B on **two** Strix Halo machines joined by USB4: an
-extension that adds two-machine support to the model in
-[Gufo](https://github.com/gufo-org/gufo). Gufo itself stays unchanged, and on
-one machine Nano runs as before.
+The TP=2 extension for NemoChonk Nano 95B-A7B: it runs the model on **two**
+Strix Halo machines joined by USB4, with [Gufo](https://github.com/gufo-org/gufo).
+For one machine, use the Nano that comes with Gufo.
 
 <p align="center">
   <a href="docs/cat.html"><img src="docs/cat.jpg" alt="A cat on a window sill at night, snow falling over the houses behind it, a steaming cup beside it." width="760"></a>
@@ -87,6 +86,8 @@ work. Rank 1 follows rank 0's draft counts, so both check the same drafts.
   (`pair/`), because Gufo 0.45.0 doesn't export it to modules, so it refuses
   other extension API revisions.
 - Long prompts read a little slower than on one machine.
+- The model code is that of Gufo 0.45.0. Later improvements to Gufo's own Nano
+  arrive here with an update of this extension.
 - The weights have [their own license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md).
 
 ## Updating for a newer Gufo
